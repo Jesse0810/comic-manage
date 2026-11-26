@@ -15,7 +15,6 @@ from comic_manage.sources import Cancelled
 
 
 GALLERY_URL = "https://e-hentai.org/g/123/0123456789/"
-STORE_URL = "https://book.dmm.co.jp/product/example/"
 
 
 class _Reply(io.BytesIO):
@@ -35,6 +34,7 @@ class ScrapeTests(unittest.TestCase):
                 "https://Ｅ-hentai.org/g/1/0123456789/",
                 "https://e-hentai.org\\@example.test/a",
                 "file:///C:/catalog.sqlite3",
+                "https://book.dmm.co.jp/detail/example/",
             ):
                 with self.subTest(url=url), self.assertRaises(ScrapeError):
                     scrape_preview(url)
@@ -45,15 +45,20 @@ class ScrapeTests(unittest.TestCase):
         with patch("comic_manage.scrape.fetch_gallery") as gallery, patch("comic_manage.scrape.fetch_storefront") as store:
             for url, kwargs in [
                 (GALLERY_URL, {"api_key": "dummy"}),
-                ("https://nhentai.net/g/123/", {"affiliate_id": "dummy"}),
-                (STORE_URL, {}),
-                (STORE_URL, {"api_key": "dummy", "affiliate_id": "fake\r\nInjected: header"}),
+                ("https://nhentai.net/g/123/", {"api_key": "fake\r\nInjected: header"}),
                 ("https://www.dlsite.com/home/work/=/product_id/RJ123456.html", {"api_key": "dummy"}),
             ]:
                 with self.subTest(url=url), self.assertRaises(ScrapeError):
                     scrape_preview(url, **kwargs)
             gallery.assert_not_called()
             store.assert_not_called()
+
+    def test_service_rejects_retired_affiliate_credentials(self):
+        with TemporaryDirectory() as folder:
+            service = ComicService(Path(folder))
+            with patch("comic_manage.scrape.request_source") as request, self.assertRaises(ServiceError):
+                service.call("scrape_preview", {"url": "https://nhentai.net/g/123/", "affiliateId": "dummy"})
+            request.assert_not_called()
 
     def test_preview_sanitizes_candidates_and_does_not_write_catalog(self):
         fake = {
@@ -101,7 +106,7 @@ class ScrapeTests(unittest.TestCase):
                 request_source("https://nhentai.net/api/v2/galleries/123")
 
     def test_redirects_and_rate_limits_return_safe_errors(self):
-        url = "https://api.dmm.com/affiliate/v3/ItemList?api_id=private-test-value"
+        url = "https://nhentai.net/api/v2/galleries/123?test=private-test-value"
         for status, code in [(302, "SCRAPE_RESTRICTED"), (429, "SCRAPE_RATE_LIMIT"), (401, "SCRAPE_AUTH")]:
             with self.subTest(status=status), patch("comic_manage.scrape_http.build_opener") as factory:
                 factory.return_value.open.side_effect = HTTPError(url, status, "remote body", {}, None)

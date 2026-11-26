@@ -6,8 +6,9 @@ const { createInterface } = require('node:readline')
 const { existsSync } = require('node:fs')
 const path = require('node:path')
 const { modelOptions } = require('./model-options.cjs')
+const { SEARCH_SITES, validSkillId } = require('./agent-skills.cjs')
 
-const METHODS = Object.freeze(['bootstrap', 'scan', 'import', 'browse_folders', 'prepare_import', 'commit_import', 'remove', 'batch_edit', 'batch_number', 'save', 'approve', 'page', 'xml', 'scrape_preview', 'model_test', 'model_assist', 'model_catalog', 'agent_prepare', 'agent_apply', 'agent_search', 'agent_search_preview', 'plan', 'export', 'cancel', 'set_output', 'backup', 'export_komga', 'komga_test', 'komga_sync', 'komga_pull', 'komga_resolve', 'source_context', 'prepare_review_sync', 'commit_review_sync', 'komga_jobs', 'komga_jobs_retry', 'komga_jobs_run'])
+const METHODS = Object.freeze(['bootstrap', 'scan', 'import', 'browse_folders', 'prepare_import', 'commit_import', 'remove', 'batch_edit', 'batch_number', 'save', 'approve', 'page', 'xml', 'scrape_preview', 'doujinshi_catalog_check', 'model_test', 'model_assist', 'model_catalog', 'agent_prepare', 'agent_apply', 'agent_search', 'agent_search_preview', 'plan', 'export', 'cancel', 'set_output', 'backup', 'export_komga', 'komga_test', 'komga_sync', 'komga_pull', 'komga_resolve', 'source_context', 'prepare_review_sync', 'commit_review_sync', 'komga_jobs', 'komga_jobs_retry', 'komga_jobs_run'])
 const LONG_METHODS = new Set(['scan', 'import', 'prepare_import', 'commit_import', 'plan', 'export', 'komga_sync', 'komga_pull', 'prepare_review_sync', 'commit_review_sync', 'komga_jobs_run', 'komga_jobs_retry', 'agent_prepare', 'agent_apply', 'agent_search', 'agent_search_preview'])
 const BATCH_TEXT_FIELDS = new Set([
   'genre', 'series', 'localized_series', 'number', 'count', 'volume', 'translator', 'publisher', 'work_group', 'text_version',
@@ -65,8 +66,6 @@ function transportProfile(profile) {
   return Object.keys(connection).sort().join(',') === 'base_url,model,provider'
 }
 
-const SEARCH_SITES = new Set(['dlsite', 'dmm', 'ehentai', 'nhentai'])
-
 function validateSearchRequest(method, params) {
   const discovery = method === 'agent_search'
   const allowed = discovery ? ['ids', 'providers'] : ['token', 'choices']
@@ -76,8 +75,8 @@ function validateSearchRequest(method, params) {
         || params.ids.some(id => !validAgentID(id)) || new Set(params.ids).size !== params.ids.length) {
       throw new Error('每次请选择 1 至 24 本不同的作品。')
     }
-    if (!Array.isArray(params.providers) || !params.providers.length || params.providers.length > SEARCH_SITES.size
-        || params.providers.some(site => !SEARCH_SITES.has(site)) || new Set(params.providers).size !== params.providers.length) {
+    if (!Array.isArray(params.providers) || !params.providers.length || params.providers.length > SEARCH_SITES.length
+        || params.providers.some(site => !SEARCH_SITES.includes(site)) || new Set(params.providers).size !== params.providers.length) {
       throw new Error('请选择要搜索的站点。')
     }
   } else if (!validAgentID(params.token) || !Array.isArray(params.choices) || !params.choices.length
@@ -87,13 +86,20 @@ function validateSearchRequest(method, params) {
   }
 }
 
+function validCatalogPath(value) {
+  return typeof value === 'string' && value.length < 32768 && !value.includes('\0') && path.isAbsolute(value)
+}
+
 function validateSearchCredentials(credentials) {
-  if (!isRecord(credentials) || Object.keys(credentials).some(site => !['dmm', 'nhentai'].includes(site))) {
+  if (!isRecord(credentials) || Object.keys(credentials).some(site => !['nhentai', 'doujinshi'].includes(site))) {
     throw new Error('站点凭据格式无效。')
   }
-  for (const [site, value] of Object.entries(credentials)) {
-    const keys = site === 'dmm' ? ['apiKey', 'affiliateId'] : ['apiKey']
-    if (!isRecord(value) || Object.keys(value).some(key => !keys.includes(key))
+  if (credentials.doujinshi !== undefined
+      && (!isRecord(credentials.doujinshi) || Object.keys(credentials.doujinshi).join(',') !== 'catalogPath'
+        || !validCatalogPath(credentials.doujinshi.catalogPath))) throw new Error('Doujinshi 归档配置无效。')
+  if (credentials.nhentai !== undefined) {
+    const value = credentials.nhentai
+    if (!isRecord(value) || Object.keys(value).some(key => key !== 'apiKey')
         || Object.values(value).some(secret => typeof secret !== 'string' || !/^[A-Za-z0-9_.=+/~-]{1,512}$/.test(secret))) {
       throw new Error('站点 API 凭据格式无效。')
     }
@@ -104,7 +110,7 @@ function validateAgentRequest(method, params) {
   if (!isRecord(params)) throw new Error('Agent 请求格式无效。')
   if (method === 'agent_search' || method === 'agent_search_preview') return validateSearchRequest(method, params)
   const prepare = method === 'agent_prepare'
-  const allowed = prepare ? ['ids', 'profile_id', 'prompt', 'use_sources', 'options'] : ['token', 'books']
+  const allowed = prepare ? ['ids', 'profile_id', 'prompt', 'use_sources', 'options', 'skill_id'] : ['token', 'books']
   if (Object.keys(params).some(key => !allowed.includes(key))) throw new Error('Agent 请求包含不支持的参数。')
   if (prepare) {
     if (!Array.isArray(params.ids) || !params.ids.length || params.ids.length > AGENT_SELECTION_MAX
@@ -112,6 +118,7 @@ function validateAgentRequest(method, params) {
     if (!validAgentID(params.profile_id) || typeof params.prompt !== 'string'
         || !params.prompt.trim() || [...params.prompt].length > AGENT_TEXT_MAX || params.prompt.includes('\0')
         || typeof params.use_sources !== 'boolean') throw new Error('请选择模型并填写有效的整理任务。')
+    if (params.skill_id !== undefined && !validSkillId(params.skill_id)) throw new Error('请选择有效的技能。')
     modelOptions(params.options, true)
     return
   }
@@ -143,13 +150,15 @@ function validateCall(method, params) {
   if (method === 'scan') strings('roots', false)
   if (['import', 'prepare_import'].includes(method)) strings('paths')
   if (method === 'browse_folders') string('path')
+  if (method === 'doujinshi_catalog_check' && (Object.keys(params).join(',') !== 'path' || !validCatalogPath(params.path))) {
+    throw new Error('归档校验参数无效。')
+  }
   if (method === 'scrape_preview') {
-    if (Object.keys(params).some(key => !['url', 'apiKey', 'affiliateId'].includes(key))
+    if (Object.keys(params).some(key => !['url', 'apiKey', 'catalogPath'].includes(key))
         || typeof params.url !== 'string' || !params.url || params.url.length > 2048) throw new Error('请提供作品的 HTTPS 链接。')
-    for (const key of ['apiKey', 'affiliateId']) {
-      if (params[key] !== undefined && (typeof params[key] !== 'string' || !/^[A-Za-z0-9_.=+/~-]{1,512}$/.test(params[key]))) {
-        throw new Error('站点 API 凭据格式无效。')
-      }
+    if (params.catalogPath !== undefined && !validCatalogPath(params.catalogPath)) throw new Error('Doujinshi 归档配置无效。')
+    if (params.apiKey !== undefined && (typeof params.apiKey !== 'string' || !/^[A-Za-z0-9_.=+/~-]{1,512}$/.test(params.apiKey))) {
+      throw new Error('站点 API 凭据格式无效。')
     }
   }
   if (['model_test', 'model_assist', 'model_catalog'].includes(method)) {
@@ -172,8 +181,13 @@ function validateCall(method, params) {
       validateSearchCredentials(credentials)
     } else if (method === 'agent_apply') validateAgentRequest(method, rest)
     else {
-      const { profile, api_key, ...request } = rest
+      const { profile, api_key, skill_instructions, catalog_path, ...request } = rest
       validateAgentRequest(method, { ...request, profile_id: 'trusted-profile' })
+      if (catalog_path !== undefined && !validCatalogPath(catalog_path)) throw new Error('Doujinshi 归档配置无效。')
+      if (skill_instructions !== undefined && (typeof skill_instructions !== 'string'
+          || !skill_instructions.trim() || [...skill_instructions].length > AGENT_TEXT_MAX || skill_instructions.includes('\0'))) {
+        throw new Error('技能操作规则无效。')
+      }
       if (!transportProfile(profile)
           || typeof api_key !== 'string' || !/^[\x20-\x7e]*$/.test(api_key)
           || api_key.length > (profile.provider === 'chatgpt-plan' ? 16384 : 4096)) throw new Error('Agent 模型配置无效。')

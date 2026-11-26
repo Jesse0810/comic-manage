@@ -2,7 +2,7 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { Check, MagicStick, Search } from '@element-plus/icons-vue'
 import type { Comic, Metadata, ModelAssistPreview, ModelConfiguration, ScrapeApplication, ScrapeFieldKey, ScrapeFields, ScrapePreview, ScrapeProvider } from '../types'
-import { ageRatings, clone, comicGenres, displayTitle, errorMessage, releaseTypes, scrapeFieldKeys } from '../types'
+import { ageRatings, clone, comicGenres, displayTitle, errorMessage, releaseTypes, scrapeFieldKeys, scrapeProviderLabels as providerNames } from '../types'
 import { invoke } from '../api'
 
 const props = defineProps<{ modelValue: boolean; comic: Comic | null; metadata: Metadata | null; disabled: boolean; modelConfiguration: ModelConfiguration }>()
@@ -13,7 +13,6 @@ const emit = defineEmits<{
 }>()
 const url = ref('')
 const apiKey = ref('')
-const affiliateId = ref('')
 const reading = ref(false)
 const error = ref('')
 const sitePreview = ref<ScrapePreview | null>(null)
@@ -35,12 +34,13 @@ const overwriteConfirmed = ref(false)
 let request = 0
 let targetId = ''
 
-const providerNames: Record<ScrapeProvider, string> = { ehentai: 'E-Hentai', nhentai: 'nhentai', dlsite: 'DLsite', dmm: 'DMM / FANZA' }
 const providerHosts: Record<ScrapeProvider, string[]> = {
   ehentai: ['e-hentai.org', 'www.e-hentai.org'],
   nhentai: ['nhentai.net', 'www.nhentai.net'],
   dlsite: ['dlsite.com', 'www.dlsite.com'],
-  dmm: ['dmm.com', 'dmm.co.jp', 'www.dmm.com', 'www.dmm.co.jp', 'book.dmm.com', 'book.dmm.co.jp'],
+  bookwalker: ['bookwalker.jp', 'www.bookwalker.jp'],
+  bangumi: ['bgm.tv', 'bangumi.tv', 'chii.in'],
+  doujinshi: ['lexidou.moe'],
 }
 function providerForUrl(value: string): ScrapeProvider | null {
   try {
@@ -60,7 +60,7 @@ function sourceKey(value: string) {
 }
 const provider = computed(() => providerForUrl(url.value))
 const existingLinks = computed(() => [...new Set((props.metadata?.web || []).map(value => value.trim()).filter(value => providerForUrl(value)))])
-const canRead = computed(() => !!provider.value && !working.value && !props.disabled && (provider.value !== 'dmm' || (!!apiKey.value.trim() && !!affiliateId.value.trim())))
+const canRead = computed(() => !!provider.value && !working.value && !props.disabled)
 const stale = computed(() => !!preview.value && !!baseline.value && JSON.stringify(props.metadata) !== JSON.stringify(baseline.value))
 const sourceAlreadyPresent = computed(() => !!sourceUrl.value && (props.metadata?.web || []).some(value => sourceKey(value) === sourceKey(sourceUrl.value)))
 const sourceWillApply = computed(() => !!sourceUrl.value && sourceSelected.value && !sourceAlreadyPresent.value)
@@ -193,10 +193,9 @@ async function read() {
   clearResult()
   const currentRequest = ++request
   const currentProvider = provider.value!
-  const credentials = currentProvider === 'nhentai' || currentProvider === 'dmm' ? apiKey.value.trim() : ''
-  const affiliate = currentProvider === 'dmm' ? affiliateId.value.trim() : ''
-  const secrets = [credentials, affiliate].filter(Boolean)
-  const params = { url: url.value.trim(), ...(credentials ? { apiKey: credentials } : {}), ...(affiliate ? { affiliateId: affiliate } : {}) }
+  const credentials = currentProvider === 'nhentai' ? apiKey.value.trim() : ''
+  const secrets = [credentials].filter(Boolean)
+  const params = { url: url.value.trim(), ...(credentials ? { apiKey: credentials } : {}) }
   reading.value = true
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -261,18 +260,18 @@ function ensureProfile() {
   }
 }
 watch(() => props.modelConfiguration, ensureProfile, { deep: true })
-watch(provider, () => { apiKey.value = ''; affiliateId.value = '' }, { flush: 'sync' })
+watch(provider, () => { apiKey.value = '' }, { flush: 'sync' })
 watch(selectedKeys, () => { overwriteConfirmed.value = false }, { deep: true, flush: 'sync' })
 watch(() => props.modelValue, visible => {
   clearResult()
-  apiKey.value = ''; affiliateId.value = ''
+  apiKey.value = ''
   targetId = visible ? props.comic?.id || '' : ''
   profileId.value = ''
   if (visible) ensureProfile()
   url.value = visible ? existingLinks.value[0] || '' : ''
 }, { flush: 'sync', immediate: true })
 watch(() => props.comic?.id, id => { if (props.modelValue && id !== targetId) close() }, { flush: 'sync' })
-onBeforeUnmount(() => { clearResult(); apiKey.value = ''; affiliateId.value = ''; url.value = '' })
+onBeforeUnmount(() => { clearResult(); apiKey.value = ''; url.value = '' })
 </script>
 
 <template>
@@ -280,13 +279,11 @@ onBeforeUnmount(() => { clearResult(); apiKey.value = ''; affiliateId.value = ''
     <div class="scrape-intro"><strong :title="metadata ? displayTitle(metadata) : ''">{{ metadata ? displayTitle(metadata) : '当前作品' }}</strong><p>可从网站读取或用模型整理资料。勾选核对过的字段，应用到当前草稿。</p></div>
     <el-form label-position="top" class="scrape-form" @submit.prevent="read">
       <el-form-item label="作品详情页链接">
-        <div class="scrape-url-row"><el-select v-if="existingLinks.length" data-testid="scrape-existing-url" :model-value="existingLinks.includes(url) ? url : ''" @update:model-value="url = String($event)" :disabled="working" placeholder="选择已有链接"><el-option v-for="link in existingLinks" :key="link" :value="link" :label="link" /></el-select><el-input data-testid="scrape-url" v-model="url" :disabled="working" clearable autocomplete="off" placeholder="粘贴 E-Hentai、nhentai、DLsite 或 DMM / FANZA 的作品详情页链接" @keyup.enter="read" /><el-button data-testid="scrape-read" type="primary" :icon="Search" :loading="reading" :disabled="!canRead" @click="read">{{ reading ? '读取中' : '读取资料' }}</el-button></div>
-        <p class="scrape-help">{{ provider ? `当前来源：${providerNames[provider]}` : url.trim() ? '暂不支持这个地址；请填写上述站点的 http(s) 作品详情页链接。' : '填入已确认的作品链接，即可获取网站资料。' }}</p>
+        <div class="scrape-url-row"><el-select v-if="existingLinks.length" data-testid="scrape-existing-url" :model-value="existingLinks.includes(url) ? url : ''" @update:model-value="url = String($event)" :disabled="working" placeholder="选择已有链接"><el-option v-for="link in existingLinks" :key="link" :value="link" :label="link" /></el-select><el-input data-testid="scrape-url" v-model="url" :disabled="working" clearable autocomplete="off" placeholder="粘贴受支持站点的作品详情页链接" @keyup.enter="read" /><el-button data-testid="scrape-read" type="primary" :icon="Search" :loading="reading" :disabled="!canRead" @click="read">{{ reading ? '读取中' : '读取资料' }}</el-button></div>
+        <p class="scrape-help">{{ provider ? `当前来源：${providerNames[provider]}` : url.trim() ? '暂不支持这个地址；请填写上述站点的 http(s) 作品详情页链接。' : '支持 DLsite、BookWalker 日站、Bangumi、Doujinshi 离线归档、E-Hentai 和 nhentai。' }}</p>
       </el-form-item>
-      <div v-if="provider === 'nhentai' || provider === 'dmm'" class="scrape-credentials">
-        <el-form-item :label="provider === 'dmm' ? 'API ID' : 'API Key（可选）'" :required="provider === 'dmm'"><el-input data-testid="scrape-api-key" v-model="apiKey" type="password" autocomplete="new-password" :disabled="working" :placeholder="provider === 'dmm' ? '输入 DMM API ID' : '公开详情可匿名读取，受访问限制时再填写'" /></el-form-item>
-        <el-form-item v-if="provider === 'dmm'" label="Affiliate ID" required><el-input data-testid="scrape-affiliate-id" v-model="affiliateId" type="password" autocomplete="new-password" :disabled="working" placeholder="输入 DMM Affiliate ID" /></el-form-item>
-        <p class="scrape-help">凭据仅用于当前弹窗的读取，关闭后清除；不保存在本机配置或漫画资料中。</p>
+      <div v-if="provider === 'nhentai'" class="scrape-credentials">
+        <el-form-item label="API Key（可选）"><el-input data-testid="scrape-api-key" v-model="apiKey" type="password" autocomplete="new-password" :disabled="working" placeholder="公开详情可匿名读取，受访问限制时再填写" /></el-form-item>
       </div>
     </el-form>
     <section class="scrape-model" aria-label="模型辅助">

@@ -1,7 +1,5 @@
 """Text-only storefront adapters. No images, cookies, logins or redirect following.
 
-DMM v3 field names are documented in the historical DMMcomLabo SDK:
-https://github.com/dmmlabo/dmm-go-sdk/blob/master/api/product.go
 DLsite's private JSON endpoints are deliberately not used. HTML fallbacks accept
 explicit product-page labels, not arbitrary body text or a guessed title.
 """
@@ -13,13 +11,12 @@ from html import unescape
 from html.parser import HTMLParser
 import json
 import re
-from urllib.parse import SplitResult, parse_qs, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
-from .scrape_http import ScrapeError, read_json
+from .scrape_http import ScrapeError
 from .sources import Cancelled
 
 
-DMM_HOSTS = frozenset({"dmm.com", "dmm.co.jp", "www.dmm.com", "www.dmm.co.jp", "book.dmm.com", "book.dmm.co.jp"})
 DLSITE_HOSTS = frozenset({"www.dlsite.com", "dlsite.com"})
 _GENRES = {
     "漫画": "漫画", "マンガ": "漫画", "コミック": "漫画", "comic": "漫画", "manga": "漫画",
@@ -29,7 +26,6 @@ _GENRES = {
     "イラスト集": "插画集", "插画集": "插画集",
 }
 _DLSITE_PATH = re.compile(r"^/[a-z][a-z0-9-]*/work/=/product_id/([A-Z]{2}\d{6,12})\.html/?$", re.I)
-_CID = re.compile(r"^[A-Za-z0-9_]{1,128}$")
 _BOOK_TYPES = {"Book", "ComicIssue", "ComicSeries", "ComicStory"}
 _BLOCKED = re.compile(r"年齢(?:確認|認証)|あなたは\s*18\s*歳以上|18\s*歳以上ですか|"
                       r"access denied|just a moment|attention required|verify (?:that )?you are human|"
@@ -108,36 +104,9 @@ def _dlsite_identity(url):
     return match.group(1).upper()
 
 
-def _dmm_identity(url):
-    _validate_url(url, DMM_HOSTS)
-    path = unquote(url.path)
-    host = url.hostname
-    if host.startswith("book."):
-        allowed = path.startswith("/detail/") or path.startswith("/product/")
-    else:
-        allowed = bool(re.match(r"^/dc/(?:doujin|book)/-/detail/", path))
-    if not allowed:
-        raise ScrapeError("DMM/FANZA 仅支持电子书或同人作品详情页，不支持视频、搜索及作者页。", "SCRAPE_URL")
-    matches = re.findall(r"(?:^|/)cid=([A-Za-z0-9_]+)(?:/|$)", path)
-    query = parse_qs(url.query, keep_blank_values=True)
-    matches.extend(query.get("cid", []))
-    if host.startswith("book.") and not matches:
-        match = re.fullmatch(r"/detail/([A-Za-z0-9_]+)/?", path)
-        if not match:
-            match = re.fullmatch(r"/product/\d+/([A-Za-z0-9_]+)/?", path)
-        if match:
-            matches.append(match.group(1))
-    if not matches or len(set(matches)) != 1 or not _CID.fullmatch(matches[0]):
-        raise ScrapeError("作品地址未包含唯一、可确认的 DMM content ID。", "SCRAPE_URL")
-    return matches[0]
-
-
-def _source_url(url, identity=""):
-    query = ""
-    if identity and "cid" in parse_qs(url.query) and not re.search(r"/cid=", unquote(url.path)):
-        query = urlencode({"cid": identity})
+def _source_url(url):
     host = "www.dlsite.com" if url.hostname == "dlsite.com" else url.hostname
-    return urlunsplit(("https", host, url.path, query, ""))
+    return urlunsplit(("https", host, url.path, "", ""))
 
 
 def _request(request, url, *, accept):
@@ -159,68 +128,6 @@ def _request(request, url, *, accept):
     except Exception:
         # API URLs can contain credentials; never echo errors/URLs from transports.
         raise ScrapeError("来源暂时不可读取，请检查网络、站点限制或 API 配置后重试。", "SCRAPE_SOURCE") from None
-
-
-def _dmm(url, credentials, request):
-    identity = _dmm_identity(url)
-    api_key = credentials.get("apiKey", "")
-    affiliate_id = credentials.get("affiliateId", "")
-    if (not isinstance(api_key, str) or not api_key.strip() or len(api_key) > 1024
-            or re.search(r"[\s\x00]", api_key)):
-        raise ScrapeError("DMM/FANZA 需要填写您自己的 API ID。", "SCRAPE_CREDENTIALS")
-    if (not isinstance(affiliate_id, str) or len(affiliate_id) > 256
-            or not re.fullmatch(r"[A-Za-z0-9_-]+-99[0-9]", affiliate_id)):
-        raise ScrapeError("请填写 API 专用 Affiliate ID（末尾为 990–999）。", "SCRAPE_CREDENTIALS")
-    site = "FANZA" if url.hostname.endswith(".co.jp") else "DMM.com"
-    query = urlencode({"api_id": api_key, "affiliate_id": affiliate_id, "site": site,
-                       "cid": identity, "hits": 1, "output": "json"})
-    payload = _request(request, "https://api.dmm.com/affiliate/v3/ItemList?" + query, accept="application/json")
-    try:
-        value = read_json(payload)
-    except Exception:
-        raise ScrapeError("DMM/FANZA 未返回可识别的 API 数据；请检查接口配置或访问限制。", "SCRAPE_SOURCE") from None
-    result = value.get("result") if isinstance(value, dict) else None
-    if not isinstance(result, dict) or str(result.get("status")) != "200":
-        raise ScrapeError("DMM/FANZA API 拒绝了请求，请检查 API ID、Affiliate ID 或稍后重试。", "SCRAPE_SOURCE")
-    items = result.get("items")
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-        raise ScrapeError("未找到唯一匹配的 DMM/FANZA 作品；未自动选择相近结果。", "SCRAPE_MATCH")
-    item = items[0]
-    if item.get("content_id") != identity:
-        raise ScrapeError("DMM/FANZA 返回作品与所填 content ID 不一致。", "SCRAPE_MATCH")
-    try:
-        link = urlsplit(item.get("URL", ""))
-        matched = _dmm_identity(link)
-        same_site = link.hostname.endswith(".co.jp") == (site == "FANZA")
-    except (ValueError, TypeError, AttributeError):
-        raise ScrapeError("DMM/FANZA 返回的作品链接无法核对。", "SCRAPE_MATCH") from None
-    if matched != identity or not same_site:
-        raise ScrapeError("DMM/FANZA 返回的作品链接与目标不一致。", "SCRAPE_MATCH")
-    info = item.get("iteminfo") if isinstance(item.get("iteminfo"), dict) else {}
-    tags = _unique(_names(info.get("genre")) + _names(info.get("keyword")))
-    type_values = [_text(item.get("category_name")), *tags]
-    content_genre = _genre(type_values)
-    service = _text(item.get("service_code"))
-    if service not in {"ebook", "doujin"} or (service == "doujin" and not _supported_text(type_values)):
-        raise ScrapeError("仅可确认电子书或漫画、小说、画集等同人图文作品；未读取音声、游戏或视频。", "SCRAPE_UNSUPPORTED")
-    title = _text(item.get("title"))
-    if not title:
-        raise ScrapeError("来源未提供可确认的作品标题。", "SCRAPE_SOURCE")
-    fields = {"title": title}
-    authors = _names(info.get("author"))
-    makers = _names(info.get("maker"))
-    if authors:
-        fields["authors"] = authors
-    if makers:
-        fields["publisher"] = "、".join(makers)
-    if tags:
-        fields["tags"] = tags
-    if content_genre:
-        fields["genre"] = content_genre
-    fields.update(_date_fields(item.get("date")))
-    if service == "doujin" and site == "FANZA":
-        fields["release_platforms"] = ["FANZA同人"]
-    return {"provider": "dmm", "sourceUrl": _source_url(link, identity), "fields": fields, "warnings": []}
 
 
 @dataclass
@@ -419,9 +326,7 @@ def _dlsite(url, request):
     return {"provider": "dlsite", "sourceUrl": source, "fields": fields, "warnings": []}
 
 
-def fetch_storefront(provider: str, url: SplitResult, credentials: dict[str, str], request) -> dict:
+def fetch_storefront(provider: str, url: SplitResult, request) -> dict:
     if provider == "dlsite":
         return _dlsite(url, request)
-    if provider == "dmm":
-        return _dmm(url, credentials, request)
     raise ScrapeError("不支持的站点。", "SCRAPE_PROVIDER")

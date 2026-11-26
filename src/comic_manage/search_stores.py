@@ -3,19 +3,17 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
-from .scrape_http import ScrapeError, read_json, request_source
+from .scrape_http import ScrapeError, request_source
 from .scrape_storefronts import (
-    _BLOCKED, _Page, _date_fields, _dlsite_identity, _dmm_identity, _names,
+    _BLOCKED, _Page, _dlsite_identity,
     _request, _source_url, _supported_text, _text, _unique,
 )
 from .sources import check_cancel
 
 _DLSITE_ORIGIN = "https://www.dlsite.com"
 _DLSITE_AREAS = ("home", "maniax", "girls")
-_DMM_ENDPOINT = "https://api.dmm.com/affiliate/v3/ItemList"
-_DMM_AREAS = (("FANZA", "doujin"), ("FANZA", "ebook"), ("DMM.com", "ebook"))
 _MAX_CANDIDATES = 16
 _MAX_QUERY_CHARS = 240
 
@@ -104,77 +102,17 @@ def _dlsite_results(payload):
     return found, complete
 
 
-def _dmm_credentials(credentials):
-    key = credentials.get("apiKey", "") if isinstance(credentials, dict) else ""
-    affiliate = credentials.get("affiliateId", "") if isinstance(credentials, dict) else ""
-    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.=+/~-]{1,512}", key):
-        raise ScrapeError("请填写您的 DMM/FANZA API ID。", "SCRAPE_CREDENTIALS")
-    if not isinstance(affiliate, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,240}-99[0-9]", affiliate):
-        raise ScrapeError("请填写 DMM/FANZA API 专用 Affiliate ID（末尾为 990–999）。", "SCRAPE_CREDENTIALS")
-    return {"api_id": key, "affiliate_id": affiliate}
-
-
-def _dmm_results(payload, site, service):
-    value = read_json(payload).get("result")
-    if not isinstance(value, dict) or str(value.get("status")) != "200":
-        raise ScrapeError("DMM/FANZA API 拒绝搜索，请检查 API ID、Affiliate ID 或访问权限。", "SCRAPE_AUTH")
-    total = _count(value.get("total_count"))
-    entries = value.get("items")
-    count = _count(value.get("result_count"))
-    if entries is None and (total == 0 or count == 0):
-        return [], total == 0
-    if not isinstance(entries, list):
-        raise ScrapeError("DMM/FANZA 未返回可核对的作品列表。", "SCRAPE_RESPONSE")
-    found = []
-    for item in entries[:_MAX_CANDIDATES]:
-        if not isinstance(item, dict) or item.get("service_code") != service:
-            continue
-        try:
-            link = urlsplit(item.get("URL", ""))
-            identity = _dmm_identity(link)
-            if item.get("content_id") != identity or link.hostname.endswith(".co.jp") != (site == "FANZA"):
-                continue
-        except (ValueError, TypeError, AttributeError):
-            continue
-        title = _text(item.get("title"), 500)
-        info = item.get("iteminfo") if isinstance(item.get("iteminfo"), dict) else {}
-        if not title or service == "doujin" and not _supported_text(
-            [_text(item.get("category_name"))] + _names(info.get("genre")) + _names(info.get("keyword"))
-        ):
-            continue
-        url = _source_url(link, identity)
-        candidate = {"url": url, "title": title, "authors": _names(info.get("author"))[:30]}
-        if makers := _names(info.get("maker")):
-            candidate["publisher"] = "、".join(makers)
-        if year := _date_fields(item.get("date")).get("year"):
-            candidate["year"] = year
-        found.append((url, candidate))
-    return found, total == len(entries) and (count is None or count == len(entries)) and len(entries) <= _MAX_CANDIDATES
-
-
-def search_store(provider: str, title: str, authors: list[str], credentials: dict[str, str], cancel=None) -> list[dict]:
+def search_store(provider: str, title: str, authors: list[str], _credentials: dict[str, str], cancel=None) -> list[dict]:
     """Query bounded public listings by title and prefer candidates with verified matching credits."""
     if not isinstance(title, str) or not 1 <= len(title.strip()) <= _MAX_QUERY_CHARS or re.search(
         r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", title
     ):
         raise ScrapeError("请输入有效的作品原名。", "SCRAPE_INPUT")
     title = title.strip()
-    if provider == "dlsite":
-        encoded = quote(title, safe="")
-        calls = [
-            (_DLSITE_ORIGIN + f"/{area}/fsr/=/keyword/{encoded}", "text/html", _dlsite_results, ())
-            for area in _DLSITE_AREAS
-        ]
-    elif provider == "dmm":
-        parameters = _dmm_credentials(credentials)
-        calls = [
-            (_DMM_ENDPOINT + "?" + urlencode({**parameters, "site": site, "service": service, "keyword": title,
-                                              "hits": _MAX_CANDIDATES, "output": "json"}),
-             "application/json", _dmm_results, (site, service))
-            for site, service in _DMM_AREAS
-        ]
-    else:
-        raise ScrapeError("此接口只支持 DLsite 和 DMM/FANZA 搜索。", "SCRAPE_PROVIDER")
+    if provider != "dlsite":
+        raise ScrapeError("此接口只支持 DLsite 搜索。", "SCRAPE_PROVIDER")
+    encoded = quote(title, safe="")
+    urls = [_DLSITE_ORIGIN + f"/{area}/fsr/=/keyword/{encoded}" for area in _DLSITE_AREAS]
 
     def request(url, *, accept):
         return request_source(url, accept=accept, cancel=cancel)
@@ -182,16 +120,14 @@ def search_store(provider: str, title: str, authors: list[str], credentials: dic
     unique = {}
     failures = []
     complete = True
-    for url, accept, parser, args in calls:
+    for url in urls:
         check_cancel(cancel)
         try:
-            results, area_complete = parser(_request(request, url, accept=accept), *args)
+            results, area_complete = _dlsite_results(_request(request, url, accept="text/html"))
         except ScrapeError as error:
             failures.append(error)
             complete = False
-            # Hitting the API after being throttled or receiving bad credentials
-            # will not make a partially completed search more reliable.
-            if error.code == "SCRAPE_RATE_LIMIT" or provider == "dmm" and error.code == "SCRAPE_AUTH":
+            if error.code == "SCRAPE_RATE_LIMIT":
                 break
             continue
         except (ValueError, TypeError, RecursionError):

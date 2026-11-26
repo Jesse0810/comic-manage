@@ -1088,26 +1088,23 @@ async function run() {
   } finally {
     await new Promise(resolve => agentModel.close(resolve))
   }
-  const siteCredentials = {
-    dmm: {apiKey:'synthetic-dmm-test-id',affiliateId:'synthetic-dmm-990'},
-    nhentai: {apiKey:'synthetic-nhentai-test-key'},
-  }
+  const siteCredentials = {nhentai: {apiKey:'synthetic-nhentai-test-key'}}
+  const nhentaiInput = "document.querySelector('input[data-testid=site-settings-nhentai-key], [data-testid=site-settings-nhentai-key] input')"
   await toggle('site-settings-open')
-  await waitFor("document.querySelector('input[data-testid=site-settings-dmm-key], [data-testid=site-settings-dmm-key] input')?.disabled === false", 'site settings loaded')
-  await setField('site-settings-dmm-key', siteCredentials.dmm.apiKey)
-  await setField('site-settings-dmm-affiliate', siteCredentials.dmm.affiliateId)
-  await toggle('site-settings-dmm-save')
-  await waitFor("document.querySelector('[data-testid=site-settings-dmm-status]')?.textContent.includes('已保存')", 'DMM credentials saved')
+  await waitFor(nhentaiInput + '?.disabled === false', 'site settings loaded')
+  assert(await evaluate("!document.querySelector('[data-testid=site-settings-dmm-key]')"))
+  assert(await evaluate("document.querySelector('[data-testid=site-settings-doujinshi-choose]')?.getClientRects().length"))
+  assert(await evaluate("document.querySelector('[data-testid=site-settings-doujinshi-status]')?.textContent.includes('未连接')"))
   await setField('site-settings-nhentai-key', siteCredentials.nhentai.apiKey)
   await toggle('site-settings-nhentai-save')
   await waitFor("document.querySelector('[data-testid=site-settings-nhentai-status]')?.textContent.includes('已保存')", 'nhentai credentials saved')
-  const siteStatus = {dmm:{configured:true},nhentai:{configured:true}}
+  const siteStatus = {nhentai:{configured:true},doujinshi:{configured:false}}
   assert.deepEqual(await call('site_config_get'), siteStatus)
   const encryptedSites = await fs.readFile(path.join(dataDir, 'site-credentials.json'), 'utf8')
   for (const value of Object.values(siteCredentials).flatMap(Object.values)) assert(!encryptedSites.includes(value))
   await capture('ComicManage-Electron-site-settings.png')
   await toggle('site-settings-close')
-  await waitFor("!document.querySelector('[data-testid=site-settings-dmm-key]')?.getClientRects().length", 'site settings closed')
+  await waitFor('!' + nhentaiInput + '?.getClientRects().length', 'site settings closed')
   // The site search UI is exercised through its real desktop bridge with synthetic provider responses.
   const siteBooks = (await call('bootstrap')).comics.filter(book => agentBooks.includes(book.metadata.title))
   const [firstSiteBook, secondSiteBook] = siteBooks
@@ -1136,19 +1133,29 @@ async function run() {
     await toggle('agent-tab-search')
     await waitFor("document.querySelector('[data-testid=agent-search-workspace]')?.getClientRects().length", 'Agent site search tab')
     await toggle('agent-search-scope-filtered')
-    await waitFor("document.querySelector('[data-testid=agent-search-dmm-status]')?.textContent.includes('已配置') && document.querySelector('[data-testid=agent-search-nhentai-status]')?.textContent.includes('已配置')", 'Agent sees persisted site statuses')
-    await evaluate("document.querySelector('input[data-testid=agent-search-provider-dmm], [data-testid=agent-search-provider-dmm] input').click()")
+    await waitFor("document.querySelector('[data-testid=agent-search-nhentai-status]')?.textContent.includes('已配置')", 'Agent sees saved nhentai credentials')
+    assert(await evaluate("!document.querySelector('[data-testid=agent-search-provider-dmm]')"))
+    assert(await evaluate("!!document.querySelector('[data-testid=agent-search-provider-doujinshi]')"))
+    for (const provider of ['nhentai', 'bookwalker', 'bangumi']) {
+      const id = 'agent-search-provider-' + provider
+      await evaluate(`(() => {
+        const item = document.querySelector('input[data-testid=${id}], [data-testid=${id}] input')
+        if (!item || item.disabled) throw new Error('Missing available provider ${provider}')
+        if (!item.checked) item.click()
+      })()`)
+    }
     await toggle('agent-search-start')
     await waitFor("document.querySelectorAll('[data-testid=agent-search-book]').length === 2", 'unique and ambiguous candidates')
     assert.equal(requests[0].method, 'agent_search')
     assert.deepEqual(requests[0].params.credentials, siteCredentials)
     assert.deepEqual(new Set(requests[0].params.ids), new Set(siteBooks.map(book=>book.id)))
+    assert(['bookwalker', 'bangumi'].every(site => requests[0].params.providers.includes(site)))
     await evaluate("document.querySelector('[data-testid=agent-search-candidate][data-candidate-id=option-b] input')?.click()")
     await toggle('agent-search-site-settings')
-    await waitFor("document.querySelector('input[data-testid=site-settings-dmm-key], [data-testid=site-settings-dmm-key] input')?.disabled === false", 'Agent opens the same settings')
-    assert.equal(await evaluate("document.querySelector('input[data-testid=site-settings-dmm-key], [data-testid=site-settings-dmm-key] input').value"), '')
+    await waitFor(nhentaiInput + '?.disabled === false', 'Agent opens the same settings')
+    assert.equal(await evaluate(nhentaiInput + '.value'), '')
     await toggle('site-settings-close')
-    await waitFor("!document.querySelector('[data-testid=site-settings-dmm-key]')?.getClientRects().length", 'return to current candidates')
+    await waitFor('!' + nhentaiInput + '?.getClientRects().length', 'return to current candidates')
     await toggle('agent-search-preview')
     await waitFor("document.querySelectorAll('[data-testid=agent-search-draft]').length === 2", 'only chosen editions get field previews')
     assert.deepEqual(requests[1].params.credentials, siteCredentials)
@@ -1158,6 +1165,26 @@ async function run() {
     await toggle('agent-search-apply')
     await waitFor("document.querySelector('[data-testid=agent-search-report]')?.textContent.includes('2 本')", 'batch draft confirmation')
     assert(requests[2].params.books.every(book=>book.fields.length === 1 && book.fields[0] === 'pencillers'))
+    await toggle('agent-search-save-skill')
+    await waitFor("document.querySelector('[data-testid=agent-skills-dialog]')?.getClientRects().length", 'task settings seed a new skill')
+    assert(await evaluate("document.querySelector('[data-testid=agent-skill-scope] .is-active')?.textContent.includes('站点刮削')"))
+    assert(await evaluate("document.querySelector('[data-testid=agent-skill-providers]')?.textContent.includes('BookWalker')"))
+    const skillName = '出版资料核对'
+    await setField('agent-skill-name', skillName)
+    await setField('agent-skill-instructions', '匹配多个版本时，优先核对作者和发行日期。')
+    await waitFor("document.querySelector('[data-testid=agent-skill-save]')?.disabled === false", 'captured site skill ready to save')
+    await toggle('agent-skill-save')
+    const savedSkill = `[...document.querySelectorAll('[data-testid^=agent-skill-item-]')].some(item => item.textContent.includes(${JSON.stringify(skillName)}))`
+    await waitFor(savedSkill, 'captured skill stored')
+    await capture('ComicManage-Electron-agent-skills.png')
+    await toggle('agent-skills-close')
+    await waitFor("!document.querySelector('[data-testid=agent-skills-dialog]')?.getClientRects().length", 'skills dialog closed')
+    await toggle('agent-skills-open')
+    await waitFor(savedSkill, 'saved skill visible after reopening')
+    await toggle('agent-skill-delete')
+    await click('删除')
+    await waitFor('!(' + savedSkill + ')', 'removed skill is no longer available')
+    await toggle('agent-skills-close')
   } finally {
     desktop.bridge.call = siteBridgeCall
   }

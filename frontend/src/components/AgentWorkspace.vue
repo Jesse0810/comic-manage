@@ -3,17 +3,20 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowRight, Check, Collection, Filter, Loading, MagicStick, Operation, Setting, VideoPause } from '@element-plus/icons-vue'
 import { invoke } from '../api'
 import { displayTitle, errorMessage } from '../types'
-import type { Comic, ModelConfiguration, ModelOptions, ModelReasoning, ModelSpeed } from '../types'
+import type { Comic, ModelConfiguration, ModelOptions, ModelReasoning, ModelSpeed, AgentSkill } from '../types'
 import { reasoningLabel, reasoningOptions, speedLabel, speedOptions } from '../model-options'
 
 const props = defineProps<{
   selected: Comic[]
   filtered: Comic[]
   configuration: ModelConfiguration
+  skills: AgentSkill[]
   disabled: boolean
 }>()
 const emit = defineEmits<{
   'model-settings': []
+  'skills-settings': []
+  'capture-skill': [seed: Partial<Omit<AgentSkill, 'id'>>]
   applied: []
   'task-state': [working: boolean]
 }>()
@@ -53,6 +56,8 @@ interface TaskInput {
   options: QuickOptions
   modelRevision: string
   modelSummary: string[]
+  skill?: AgentSkill
+  taskText: string
 }
 
 const MAX_BOOKS = 24
@@ -70,6 +75,10 @@ const examples = [
 
 const scope = ref<Scope>('selected')
 const prompt = ref('')
+const skillId = ref('')
+const organizeSkills = computed(() => props.skills.filter(item => item.enabled && item.scope !== 'search'))
+const activeSkill = computed(() => organizeSkills.value.find(item => item.id === skillId.value))
+watch(organizeSkills, items => { if (!items.some(item => item.id === skillId.value)) skillId.value = '' })
 const model = ref('')
 const reasoningOverride = ref<ModelReasoning | 'inherit'>('inherit')
 const speedOverride = ref<ModelSpeed | 'inherit'>('inherit')
@@ -119,7 +128,9 @@ const request = computed<TaskInput>(() => ({
   scope: scope.value,
   ids: targets.value.map(book => book.id),
   model: model.value,
-  prompt: prompt.value.trim(),
+  prompt: prompt.value.trim() || (activeSkill.value ? '按所选技能的规则核对这批作品。' : ''),
+  taskText: prompt.value.trim(),
+  skill: activeSkill.value,
   sources: useSources.value,
   options: quickOptions.value,
   modelRevision: modelRevision.value,
@@ -132,7 +143,7 @@ const isStale = computed(() => {
   const past = submitted.value
   const current = request.value
   return past != null && (past.scope !== current.scope || past.model !== current.model ||
-    past.modelRevision !== current.modelRevision || past.prompt !== current.prompt || past.sources !== current.sources ||
+    past.skill !== current.skill || past.modelRevision !== current.modelRevision || past.prompt !== current.prompt || past.sources !== current.sources ||
     past.ids.length !== current.ids.length || past.ids.some(id => !current.ids.includes(id)))
 })
 const reviewEnabled = computed(() => availableForPrompt.value && !isStale.value && !report.value &&
@@ -231,6 +242,12 @@ function endTask() {
   emit('task-state', false)
 }
 
+function captureSkill() {
+  const completed = submitted.value
+  if (!completed || !report.value?.updated) return
+  emit('capture-skill', { scope: 'organize', instructions: completed.taskText || completed.skill?.instructions || '' })
+}
+
 async function prepare() {
   if (!canGenerate.value || !modelProfile.value) return
   const input = request.value
@@ -244,6 +261,7 @@ async function prepare() {
   try {
     const response = await invoke<AgentPlan>('agent_prepare', {
       ids: input.ids, profile_id: input.model, prompt: input.prompt, use_sources: input.sources,
+      ...(input.skill ? { skill_id: input.skill.id } : {}),
       ...(Object.keys(input.options).length ? { options: input.options } : {}),
     })
     plan.value = response
@@ -325,6 +343,14 @@ async function openChatGPTUsage() {
               {{ item.label }}
             </button>
           </div>
+          <div class="agent-skill-picker">
+            <label for="agent-organize-skill">本次技能</label>
+            <el-select id="agent-organize-skill" v-model="skillId" clearable :disabled="!availableForPrompt" placeholder="选择整理技能（可选）" data-testid="agent-organize-skill">
+              <el-option v-for="item in organizeSkills" :key="item.id" :value="item.id" :label="item.name" />
+            </el-select>
+            <el-button link :disabled="!availableForPrompt" @click="emit('skills-settings')">管理技能</el-button>
+          </div>
+          <p v-if="activeSkill?.description" class="agent-skill-note">{{ activeSkill.description }}</p>
           <div class="agent-model-toolbar" role="group" aria-label="本次任务模型" title="在此为 Agent 设置独立模型参数" data-testid="agent-quick-model">
             <div class="agent-model-field">
               <div class="agent-model-label">
@@ -437,11 +463,11 @@ async function openChatGPTUsage() {
             <el-button link :disabled="!reviewEnabled || !chosenFields" @click="checked.clear()">取消勾选</el-button>
           </div>
         </div>
-        <p class="agent-task-quote">{{ submitted.prompt }}</p>
+        <p class="agent-task-quote">{{ submitted.prompt }}<span v-if="submitted.skill" class="agent-skill-used">技能 · {{ submitted.skill.name }}</span></p>
         <el-alert v-if="plan.cancelled" title="任务已取消。请重新生成后再保存草稿。" type="warning" show-icon :closable="false" />
         <el-alert v-else-if="isStale && !report" title="本次任务设置或作品范围已变化，请重新生成方案。" type="warning" show-icon :closable="false" />
         <div v-if="report" class="agent-report" data-testid="agent-report" role="status">
-          <div class="agent-report-summary"><el-icon><Check /></el-icon><strong>已保存 {{ report.updated }} 本草稿</strong><span v-if="report.skipped">跳过 {{ report.skipped }} 本</span><span v-if="report.cancelled">保存已取消</span></div>
+          <div class="agent-report-summary"><el-icon><Check /></el-icon><strong>已保存 {{ report.updated }} 本草稿</strong><span v-if="report.skipped">跳过 {{ report.skipped }} 本</span><span v-if="report.cancelled">保存已取消</span><el-button v-if="report.updated" link data-testid="agent-save-skill" :disabled="!availableForPrompt" @click="captureSkill">另存为技能</el-button></div>
           <ul v-if="report.errors?.length"><li v-for="entry in report.errors" :key="entry.id"><strong>{{ entry.title || '作品' }}</strong> {{ entry.message }}</li></ul>
         </div>
         <div v-if="!plan.books.length" class="agent-review-empty">本次没有可核对的作品。</div>
@@ -522,6 +548,10 @@ async function openChatGPTUsage() {
 .agent-examples button { color: #547363; border: 1px solid #dfe9df; background: #f7faf6; border-radius: 7px; padding: 5px 11px; min-height: 28px; }
 .agent-examples button:hover:not(:disabled) { color: #2d6248; border-color: #b9d2be; background: #eaf4e9; }
 .agent-examples button:disabled { opacity: .62; }
+.agent-skill-picker { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 10px; }
+.agent-composer .agent-skill-picker label { margin: 0; }
+.agent-skill-note, .agent-skill-used { display: block; margin: 0 0 8px; font-size: 12px; color: var(--agent-muted); overflow-wrap: anywhere; }
+.agent-skill-used { margin: 4px 0 0; }
 .agent-model-toolbar { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr)); gap: 12px; padding: 11px 12px 12px; margin-bottom: 12px; border: 1px solid #e4ebe2; border-radius: 8px; background: #f8faf7; }
 .agent-model-field { min-width: 0; }
 .agent-model-label { display: flex; align-items: center; justify-content: space-between; gap: 5px; min-height: 22px; margin-bottom: 5px; }

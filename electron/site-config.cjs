@@ -4,9 +4,8 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { randomUUID } = require('node:crypto')
 
-const PROVIDERS = ['dmm', 'nhentai']
+const PROVIDERS = ['nhentai']
 const KEY = /^[A-Za-z0-9_.=+/~-]{1,512}$/
-const AFFILIATE_ID = /^[A-Za-z0-9_-]{1,240}-99[0-9]$/
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
 
 function configuration(value) {
@@ -26,16 +25,9 @@ function cleanCredential(value, pattern, name) {
 
 function credentialInput(input) {
   if (!configuration(input)) throw new Error('站点凭据格式无效。')
-  const { provider, apiKey, affiliateId } = input
+  const { provider, apiKey } = input
   checkProvider(provider)
-  const fields = provider === 'dmm' ? ['provider', 'apiKey', 'affiliateId'] : ['provider', 'apiKey']
-  if (Object.keys(input).some(field => !fields.includes(field))) throw new Error('站点凭据格式无效。')
-  if (provider === 'dmm') {
-    return {
-      apiKey: cleanCredential(apiKey, KEY, 'DMM/FANZA API ID'),
-      affiliateId: cleanCredential(affiliateId, AFFILIATE_ID, 'DMM/FANZA API 专用 Affiliate ID（末尾为 990–999）'),
-    }
-  }
+  if (Object.keys(input).some(field => !['provider', 'apiKey'].includes(field))) throw new Error('站点凭据格式无效。')
   return { apiKey: cleanCredential(apiKey, KEY, 'nhentai API Key') }
 }
 
@@ -58,8 +50,12 @@ class SiteConfigStore {
     try {
       const value = JSON.parse(raw)
       if (!configuration(value) || value.version !== 1
-          || Object.keys(value).some(field => field !== 'version' && !PROVIDERS.includes(field))) throw new Error()
-      return value
+          || Object.keys(value).some(field => !['version', 'dmm', 'doujinshiCatalogPath', ...PROVIDERS].includes(field))) throw new Error()
+      // Ignore credentials for the retired provider. The next save drops the legacy entry.
+      const catalog = value.doujinshiCatalogPath
+      return { version: 1, nhentai: value.nhentai,
+        ...(typeof catalog === 'string' && path.isAbsolute(catalog) && !catalog.includes('\0') && catalog.length < 32768
+          ? { doujinshiCatalogPath: catalog } : {}) }
     } catch {
       throw new Error('本机站点凭据配置无法读取，请检查站点凭据配置文件。')
     }
@@ -81,7 +77,10 @@ class SiteConfigStore {
     const entries = await Promise.all(PROVIDERS.map(async provider => [
       provider, { configured: !!await this.decrypt(provider, value[provider]) },
     ]))
-    return Object.fromEntries(entries)
+    const catalog = value.doujinshiCatalogPath
+    const available = catalog && await fs.stat(catalog).then(info => info.isFile()).catch(() => false)
+    return { ...Object.fromEntries(entries),
+      doujinshi: { configured: !!available, ...(catalog ? { filename: path.basename(catalog) } : {}) } }
   }
 
   async get() {
@@ -91,11 +90,14 @@ class SiteConfigStore {
 
   async credentials(providers) {
     const selected = PROVIDERS.filter(provider => providers.includes(provider))
-    if (!selected.length) return {}
+    if (!selected.length && !providers.includes('doujinshi')) return {}
     await this.pending
     const saved = await this.read().catch(() => null)
     if (!saved) return {}
     const credentials = {}
+    if (providers.includes('doujinshi') && saved.doujinshiCatalogPath) {
+      credentials.doujinshi = { catalogPath: saved.doujinshiCatalogPath }
+    }
     for (const provider of selected) {
       const entry = await this.decrypt(provider, saved[provider])
       if (entry) credentials[provider] = entry
@@ -135,6 +137,13 @@ class SiteConfigStore {
     return this.change(current => {
       checkProvider(provider)
       delete current[provider]
+    })
+  }
+
+  setDoujinshiCatalog(filename) {
+    return this.change(current => {
+      if (filename) current.doujinshiCatalogPath = filename
+      else delete current.doujinshiCatalogPath
     })
   }
 

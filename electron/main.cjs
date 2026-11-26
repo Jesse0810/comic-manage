@@ -11,6 +11,7 @@ const { ChatGPTAuth, CHATGPT_USAGE_URL } = require('./chatgpt-auth.cjs')
 const { ModelConfigStore } = require('./model-config.cjs')
 const { modelOptions } = require('./model-options.cjs')
 const { SiteConfigStore } = require('./site-config.cjs')
+const { AgentSkillStore } = require('./agent-skills.cjs')
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'comic', privileges: { standard: true, secure: true, supportFetchAPI: true } }])
 
@@ -63,6 +64,7 @@ async function createApplication({ dataDir = defaultDataDirectory(), show = true
   const komgaConfig = new KomgaConfigStore(dataDir, safeStorage)
   const modelConfig = new ModelConfigStore(dataDir, safeStorage)
   const siteConfig = new SiteConfigStore(dataDir, safeStorage)
+  const agentSkills = new AgentSkillStore(dataDir)
   const chatgptAuth = new ChatGPTAuth(dataDir, safeStorage)
   const modelConnection = async credentials => credentials.profile.provider === 'chatgpt-plan'
     ? { ...credentials, api_key: await chatgptAuth.accessToken() } : credentials
@@ -156,24 +158,46 @@ async function createApplication({ dataDir = defaultDataDirectory(), show = true
         if (task.cancelled) return task.emptyResult
         if (method === 'agent_search' || method === 'agent_search_preview') {
           // The service resolves saved candidate IDs to providers during preview.
-          const providers = method === 'agent_search' ? params.providers : ['dmm', 'nhentai']
+          const providers = method === 'agent_search' ? params.providers : ['nhentai', 'doujinshi']
           const credentials = await siteConfig.credentials(providers)
           return await callService(method, { ...params, credentials, komga_scope }, task)
         }
         if (method === 'agent_apply') return await callService(method, { ...params, komga_scope }, task)
-        const { profile_id, options, ...request } = params
+        const { profile_id, options, skill_id, ...request } = params
+        const skill_instructions = skill_id ? await agentSkills.forOrganize(skill_id) : undefined
         const { name, ...connection } = await modelConfig.connection(profile_id)
         if (options && Object.keys(options).length) {
           connection.profile = { ...connection.profile, options: { ...connection.profile.options, ...modelOptions(options, true) } }
         }
         const credentials = await modelConnection(connection)
-        return await callService(method, { ...request, ...credentials, komga_scope }, task)
+        const catalogs = request.use_sources ? await siteConfig.credentials(['doujinshi']) : {}
+        return await callService(method, { ...request, ...credentials, ...(skill_instructions ? { skill_instructions } : {}),
+          ...(catalogs.doujinshi ? { catalog_path: catalogs.doujinshi.catalogPath } : {}), komga_scope }, task)
       } catch (error) {
         if (task.cancelled) return task.emptyResult
         throw error
       } finally {
         agentTask = undefined
       }
+    }
+    if (['doujinshi_catalog_choose', 'doujinshi_catalog_clear'].includes(method)) {
+      if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length) throw new Error('归档设置参数无效。')
+      if (method === 'doujinshi_catalog_clear') return siteConfig.setDoujinshiCatalog()
+      const result = await dialog.showOpenDialog(window, {
+        title: '选择 LexiDou SQLite 归档', properties: ['openFile'],
+        filters: [{ name: 'SQLite 数据库', extensions: ['sqlite'] }],
+      })
+      if (result.canceled || !result.filePaths[0]) return siteConfig.get()
+      const filename = await realpath(result.filePaths[0])
+      await callService('doujinshi_catalog_check', { path: filename })
+      return siteConfig.setDoujinshiCatalog(filename)
+    }
+    if (['agent_skills_get', 'agent_skill_save', 'agent_skill_remove'].includes(method)) {
+      if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('技能请求参数无效。')
+      if (method === 'agent_skill_save') return agentSkills.save(params)
+      if (method === 'agent_skill_remove' && Object.keys(params).join(',') === 'id') return agentSkills.remove(params.id)
+      if (method === 'agent_skills_get' && !Object.keys(params).length) return agentSkills.get()
+      throw new Error('技能请求参数无效。')
     }
     if (['site_config_get', 'site_config_save', 'site_config_clear'].includes(method)) {
       if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('站点设置参数无效。')
@@ -219,8 +243,20 @@ async function createApplication({ dataDir = defaultDataDirectory(), show = true
       const result = await callService('model_assist', { ...work, ...await modelConnection(connection) })
       return { ...result, model_name: name }
     }
-    if (['komga_test', 'source_context', 'komga_jobs_run', 'model_test', 'model_assist', 'model_catalog'].includes(method)) throw new Error('此操作只允许主进程调用。')
+    if (['komga_test', 'source_context', 'komga_jobs_run', 'model_test', 'model_assist', 'model_catalog', 'doujinshi_catalog_check'].includes(method)) throw new Error('此操作只允许主进程调用。')
     validateCall(method, params)
+    if (method === 'scrape_preview') {
+      if (Object.hasOwn(params, 'catalogPath')) throw new Error('请通过刮削来源设置选择归档。')
+      const hostname = URL.canParse(params.url) ? new URL(params.url).hostname : ''
+      if (hostname === 'lexidou.moe') {
+        const { doujinshi } = await siteConfig.credentials(['doujinshi'])
+        if (doujinshi) return callService(method, { ...params, catalogPath: doujinshi.catalogPath })
+      }
+      if (['nhentai.net', 'www.nhentai.net'].includes(hostname) && params.apiKey === undefined) {
+        const { nhentai } = await siteConfig.credentials(['nhentai'])
+        if (nhentai) return callService(method, { ...params, apiKey: nhentai.apiKey })
+      }
+    }
     if (method === 'batch_number') {
       if (Object.hasOwn(params, 'komga_scope')) throw new Error('批量编号不接受自定义书库范围。')
       const komga_scope = await komgaConfig.get().then(currentKomgaScope).catch(() => '')

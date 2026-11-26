@@ -15,8 +15,31 @@ export interface Metadata {
   genre: string; tags: string[]; translated: boolean; uncensored: boolean; full_color: boolean
   language: string; age_rating: string; summary: string; year: string; month: string; cover_index: number; original_xml: string
 }
-export type ScrapeProvider = 'ehentai' | 'nhentai' | 'dlsite' | 'dmm'
-export type SiteConfiguration = Record<'dmm' | 'nhentai', { configured: boolean }>
+export const scrapeProviderLabels = {
+  dlsite: 'DLsite',
+  bookwalker: 'BookWalker（日站）',
+  bangumi: 'Bangumi',
+  doujinshi: 'Doujinshi（离线归档）',
+  ehentai: 'E-Hentai',
+  nhentai: 'nhentai',
+} as const
+export type ScrapeProvider = keyof typeof scrapeProviderLabels
+export const scrapeProviders = (Object.keys(scrapeProviderLabels) as ScrapeProvider[])
+  .map(id => ({ id, label: scrapeProviderLabels[id] }))
+export interface SiteConfiguration {
+  nhentai: { configured: boolean }
+  doujinshi: { configured: boolean; filename?: string }
+}
+export interface AgentSkill {
+  id: string
+  name: string
+  description: string
+  instructions: string
+  scope: 'organize' | 'search' | 'both'
+  providers: ScrapeProvider[]
+  enabled: boolean
+}
+export type AgentSkillInput = Omit<AgentSkill, 'id'> & { id?: string }
 export const scrapeFieldKeys = ['title', 'authors', 'pencillers', 'publisher', 'translator', 'original_works', 'characters', 'genre', 'tags', 'language', 'release_type', 'release_platforms', 'year', 'month', 'day', 'summary', 'age_rating'] as const
 export type ScrapeFieldKey = typeof scrapeFieldKeys[number]
 export type ScrapeFields = Partial<Pick<Metadata, ScrapeFieldKey>>

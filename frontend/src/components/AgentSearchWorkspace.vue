@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Collection, Filter, Loading, Search, Setting, VideoPause } from '@element-plus/icons-vue'
 import { invoke } from '../api'
-import { displayTitle, errorMessage } from '../types'
-import type { Comic, ScrapeProvider, SiteConfiguration } from '../types'
+import { displayTitle, errorMessage, scrapeProviders } from '../types'
+import type { AgentSkill, Comic, ScrapeProvider, SiteConfiguration } from '../types'
 
 const props = defineProps<{
   selected: Comic[]
@@ -11,8 +11,9 @@ const props = defineProps<{
   disabled: boolean
   siteConfig: SiteConfiguration | null
   siteConfigLoading?: boolean
+  skills: AgentSkill[]
 }>()
-const emit = defineEmits<{ applied: []; 'task-state': [working: boolean]; 'site-settings': [] }>()
+const emit = defineEmits<{ applied: []; 'task-state': [working: boolean]; 'site-settings': []; 'skills-settings': []; 'capture-skill': [seed: Partial<Omit<AgentSkill, 'id'>>] }>()
 
 type Scope = 'selected' | 'filtered'
 type Work = 'search' | 'preview' | 'apply'
@@ -52,12 +53,6 @@ interface ApplyResult {
 }
 
 const MAX_BOOKS = 24
-const providers: { id: ScrapeProvider; label: string }[] = [
-  { id: 'dlsite', label: 'DLsite' },
-  { id: 'dmm', label: 'DMM / FANZA' },
-  { id: 'ehentai', label: 'E-Hentai' },
-  { id: 'nhentai', label: 'nhentai' },
-]
 const statusLabels: Record<MatchStatus, string> = {
   matched: '已匹配', ambiguous: '待选择', unmatched: '未找到', error: '搜索失败',
 }
@@ -73,6 +68,16 @@ const fields: Record<string, string> = {
 
 const scope = ref<Scope>('selected')
 const sites = ref<ScrapeProvider[]>(['dlsite', 'ehentai', 'nhentai'])
+const skillId = ref('')
+const searchSkills = computed(() => props.skills.filter(skill => skill.enabled && skill.scope !== 'organize'))
+const activeSkill = computed(() => searchSkills.value.find(skill => skill.id === skillId.value))
+watch(searchSkills, items => { if (!items.some(item => item.id === skillId.value)) skillId.value = '' })
+function selectSkill(id: string) {
+  skillId.value = id
+  if (activeSkill.value) sites.value = [...activeSkill.value.providers]
+}
+const submittedSites = ref<ScrapeProvider[]>([])
+const submittedGuidance = ref('')
 const work = ref<Work | ''>('')
 const cancelling = ref(false)
 const message = ref('')
@@ -92,13 +97,13 @@ let unsubscribe: (() => void) | undefined
 
 const targets = computed(() => Array.from(new Map(props[scope.value].map(book => [book.id, book])).values()))
 const targetById = computed(() => new Map(targets.value.map(book => [book.id, book])))
-const searchKey = computed(() => JSON.stringify([scope.value, targets.value.map(book => book.id).sort(), [...sites.value].sort()]))
+const searchKey = computed(() => JSON.stringify([scope.value, targets.value.map(book => book.id).sort(), sites.value]))
 const busy = computed(() => props.disabled || !!work.value)
-const hasDmm = computed(() => sites.value.includes('dmm'))
-const dmmReady = computed(() => props.siteConfig?.dmm.configured === true)
+const hasDoujinshi = computed(() => sites.value.includes('doujinshi'))
+const doujinshiReady = computed(() => props.siteConfig?.doujinshi.configured === true)
 const nhentaiReady = computed(() => props.siteConfig?.nhentai.configured === true)
 const canSearch = computed(() => !busy.value && targets.value.length > 0 && targets.value.length <= MAX_BOOKS &&
-  sites.value.length > 0 && (!hasDmm.value || dmmReady.value))
+  sites.value.length > 0 && (!hasDoujinshi.value || doujinshiReady.value))
 const isStale = computed(() => !!submitted.value && submitted.value !== searchKey.value)
 const choices = computed<Choice[]>(() => (results.value?.books ?? []).flatMap(book => {
   const candidateId = picked.value.get(book.id)
@@ -111,9 +116,9 @@ const counts = computed(() => {
 })
 const choiceKey = computed(() => JSON.stringify(choices.value))
 const canChoose = computed(() => !busy.value && !isStale.value && !!results.value?.token)
-const needsDmmDetails = computed(() => choices.value.some(choice => results.value?.books.some(book =>
-  book.id === choice.id && book.candidates.some(item => item.id === choice.candidateId && item.provider === 'dmm'))))
-const canPreview = computed(() => canChoose.value && !!choices.value.length && (!needsDmmDetails.value || dmmReady.value))
+const needsDoujinshiDetails = computed(() => choices.value.some(choice => results.value?.books.some(book =>
+  book.id === choice.id && book.candidates.some(item => item.id === choice.candidateId && item.provider === 'doujinshi'))))
+const canPreview = computed(() => canChoose.value && !!choices.value.length && (!needsDoujinshiDetails.value || doujinshiReady.value))
 const reviewEnabled = computed(() => canChoose.value && !report.value && !!plan.value?.token &&
   !plan.value.cancelled && previewFor.value === choiceKey.value)
 const offers = computed(() => (plan.value?.books ?? []).reduce((sum, book) => sum + book.fields.length, 0))
@@ -131,10 +136,10 @@ onMounted(() => {
 onBeforeUnmount(() => unsubscribe?.())
 
 function providerName(provider: ScrapeProvider) {
-  return providers.find(site => site.id === provider)?.label ?? provider
+  return scrapeProviders.find(site => site.id === provider)?.label ?? provider
 }
 function sourceName(source: string) {
-  return providers.find(site => site.id === source)?.label ?? source
+  return scrapeProviders.find(site => site.id === source)?.label ?? source
 }
 function authorsFor(book: SearchBook) {
   return book.authorSummary || book.matchedAuthors?.join('、') || targetById.value.get(book.id)?.metadata.authors.join('、') || ''
@@ -198,6 +203,8 @@ async function search() {
   if (!canSearch.value) return
   const request = { ids: targets.value.map(book => book.id), providers: [...sites.value] }
   submitted.value = searchKey.value
+  submittedSites.value = request.providers
+  submittedGuidance.value = activeSkill.value?.instructions ?? ''
   results.value = plan.value = report.value = null
   candidateBooks.value.clear()
   picked.value.clear()
@@ -250,6 +257,10 @@ async function apply() {
     problem.value = errorMessage(error)
   } finally { finish() }
 }
+function captureSkill() {
+  if (!report.value?.updated) return
+  emit('capture-skill', { scope: 'search', providers: [...submittedSites.value], instructions: submittedGuidance.value })
+}
 async function cancel() {
   if (!work.value || cancelling.value) return
   cancelling.value = true
@@ -292,14 +303,22 @@ async function cancel() {
               <h2 id="site-providers-heading">搜索站点</h2>
               <el-button link :icon="Setting" :disabled="busy" data-testid="agent-search-site-settings" @click="emit('site-settings')">站点设置</el-button>
             </div>
-            <p class="site-note site-provider-note">搜索请求会向所选站点发送原名和作者。</p>
+            <div class="search-skill-picker">
+              <el-select :model-value="skillId" clearable :disabled="busy" aria-label="本次搜索技能" placeholder="选用搜索技能（可选）"
+                data-testid="agent-search-skill" @update:model-value="selectSkill">
+                <el-option v-for="item in searchSkills" :key="item.id" :value="item.id" :label="item.name" />
+              </el-select>
+              <el-button link :disabled="busy" @click="emit('skills-settings')">管理技能</el-button>
+            </div>
+            <p v-if="activeSkill?.description" class="site-note">{{ activeSkill.description }}</p>
+            <p class="site-note site-provider-note">在线来源接收作品原名和作者。Doujinshi 查询本机索引。</p>
             <el-checkbox-group v-model="sites" :disabled="busy" class="site-providers">
-              <el-checkbox v-for="site in providers" :key="site.id" :value="site.id" :data-testid="'agent-search-provider-' + site.id">{{ site.label }}</el-checkbox>
+              <el-checkbox v-for="site in scrapeProviders" :key="site.id" :value="site.id" :data-testid="'agent-search-provider-' + site.id">{{ site.label }}</el-checkbox>
             </el-checkbox-group>
             <p v-if="siteConfigLoading" class="site-note">正在读取站点设置…</p>
             <div v-else class="site-provider-status">
-              <span class="site-note" :class="{ warning: hasDmm && !dmmReady }" data-testid="agent-search-dmm-status">
-                {{ dmmReady ? 'DMM / FANZA 已配置' : 'DMM / FANZA 需要配置后使用' }}
+              <span class="site-note" :class="{ warning: hasDoujinshi && !doujinshiReady }" data-testid="agent-search-doujinshi-status">
+                {{ doujinshiReady ? 'Doujinshi 归档已配置' : 'Doujinshi 需要选择归档文件' }}
               </span>
               <span class="site-note" data-testid="agent-search-nhentai-status">
                 {{ nhentaiReady ? 'nhentai 已配置' : 'nhentai 可公开搜索，API Key 选填' }}
@@ -325,6 +344,7 @@ async function cancel() {
         </div>
         <el-alert v-if="results.cancelled" :title="results.token ? '搜索已取消，可以继续核对已完成的作品。' : '搜索已取消。请重新搜索后再读取候选。'" type="warning" :closable="false" show-icon />
         <el-alert v-else-if="isStale" title="搜索范围或站点已变化，请重新搜索。" type="warning" :closable="false" show-icon />
+        <p v-if="submittedGuidance" class="site-note skill-guidance">技能核对规则 · {{ submittedGuidance }}</p>
         <article v-for="book in results.books" :key="book.id" class="site-book" data-testid="agent-search-book" :data-book-id="book.id">
           <button type="button" class="site-book-heading" :aria-expanded="candidateBooks.has(book.id)" @click="toggleExpanded(candidateBooks, book.id)">
             <span class="site-caret" aria-hidden="true">{{ candidateBooks.has(book.id) ? '▾' : '▸' }}</span>
@@ -352,8 +372,8 @@ async function cancel() {
           </div>
         </article>
         <footer class="site-actions site-sticky">
-          <div v-if="needsDmmDetails && !dmmReady" class="site-provider-status">
-            <span class="site-note warning">读取 DMM / FANZA 候选前，请先配置站点凭据。</span>
+          <div v-if="needsDoujinshiDetails && !doujinshiReady" class="site-provider-status">
+            <span class="site-note warning">读取 Doujinshi 候选前，请先选择归档文件。</span>
             <el-button link :disabled="busy" @click="emit('site-settings')">站点设置</el-button>
           </div>
           <span v-else class="site-note">已选 {{ choices.length }} 本，未选择的作品会跳过。</span>
@@ -372,7 +392,7 @@ async function cancel() {
         <el-alert v-if="plan.cancelled" title="详情读取已取消。请重新读取后再保存草稿。" type="warning" :closable="false" show-icon />
         <el-alert v-else-if="!report && (isStale || previewFor !== choiceKey)" title="已选候选或搜索范围有变化，请重新读取详情。" type="warning" :closable="false" show-icon />
         <div v-if="report" class="site-report" role="status" data-testid="agent-search-report">
-          <strong>已保存 {{ report.updated }} 本草稿</strong><span v-if="report.skipped"> · 跳过 {{ report.skipped }} 本</span><span v-if="report.cancelled"> · 保存已取消</span>
+          <strong>已保存 {{ report.updated }} 本草稿</strong><span v-if="report.skipped"> · 跳过 {{ report.skipped }} 本</span><span v-if="report.cancelled"> · 保存已取消</span><el-button v-if="report.updated" link data-testid="agent-search-save-skill" :disabled="busy" @click="captureSkill">另存为技能</el-button>
           <ul v-if="report.errors?.length" class="site-warnings"><li v-for="(item, index) in report.errors" :key="index">{{ item.title }} · {{ item.message }}</li></ul>
         </div>
         <article v-for="book in plan.books" :key="book.id" class="site-book" data-testid="agent-search-draft" :data-book-id="book.id">
@@ -419,6 +439,9 @@ async function cancel() {
 .site-card { padding: 16px 18px 8px; border: 1px solid var(--site-line); border-radius: 12px; background: #fff; }
 .site-card h2 { font-size: 16px; color: var(--site-ink); margin: 0; line-height: 1.45; }
 .site-setup { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 20px; }
+.search-skill-picker { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.search-skill-picker .el-select { width: min(270px, 100%); }
+.skill-guidance { white-space: pre-wrap; overflow-wrap: anywhere; }
 .site-setup > section { min-width: 0; }
 .site-scopes { margin-top: 10px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .site-scopes button {

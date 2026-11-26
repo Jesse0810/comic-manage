@@ -7,6 +7,8 @@ import re
 from urllib.parse import SplitResult, urlsplit
 
 from .metadata import AGE_RATINGS, GENRES, RELEASE_PLATFORMS, RELEASE_TYPES, Metadata, unique
+from .scrape_bookwalker import BOOKWALKER_HOSTS, bookwalker_identity, fetch_bookwalker
+from .scrape_catalogs import BANGUMI_HOSTS, DOUJINSHI_HOSTS, catalog_identity, fetch_catalog
 from .scrape_galleries import fetch_gallery
 from .scrape_http import ScrapeError, request_source
 from .scrape_storefronts import fetch_storefront
@@ -15,9 +17,9 @@ SOURCES = {
     "e-hentai.org": "ehentai", "www.e-hentai.org": "ehentai",
     "nhentai.net": "nhentai", "www.nhentai.net": "nhentai",
     "dlsite.com": "dlsite", "www.dlsite.com": "dlsite",
-    "dmm.com": "dmm", "dmm.co.jp": "dmm",
-    "www.dmm.com": "dmm", "www.dmm.co.jp": "dmm",
-    "book.dmm.com": "dmm", "book.dmm.co.jp": "dmm",
+    **dict.fromkeys(BOOKWALKER_HOSTS, "bookwalker"),
+    **dict.fromkeys(BANGUMI_HOSTS, "bangumi"),
+    **dict.fromkeys(DOUJINSHI_HOSTS, "doujinshi"),
 }
 TEXT_FIELDS = {"title": 500, "publisher": 500, "summary": 8000, "language": 35}
 LIST_FIELDS = {"authors": 30, "pencillers": 30, "original_works": 1, "characters": 50,
@@ -39,8 +41,15 @@ def work_link(value: str) -> tuple[str, SplitResult]:
         if url.scheme not in ("https", "http") or not provider or url.netloc.lower() != url.hostname:
             raise ValueError
     except ValueError:
-        raise ScrapeError("请粘贴 E-Hentai、nhentai、DLsite 或 DMM/FANZA 的作品链接。") from None
-    return provider, url._replace(scheme="https")
+        raise ScrapeError("请粘贴受支持站点的作品详情链接。") from None
+    url = url._replace(scheme="https")
+    if provider == "bookwalker":
+        canonical, _ = bookwalker_identity(url)
+        return provider, urlsplit(canonical)
+    if provider in ("bangumi", "doujinshi"):
+        canonical, _ = catalog_identity(provider, url)
+        return provider, urlsplit(canonical)
+    return provider, url
 
 
 def _plain_text(value, limit: int) -> str:
@@ -89,22 +98,26 @@ def _fields(raw: dict) -> dict:
     return result
 
 
-def scrape_preview(url: str, *, api_key: str | None = None, affiliate_id: str | None = None, cancel=None) -> dict:
+def scrape_preview(url: str, *, api_key: str | None = None, catalog_path: str | None = None, cancel=None) -> dict:
     provider, parsed = work_link(url)
     credentials = {}
-    for key, value in (("apiKey", api_key), ("affiliateId", affiliate_id)):
-        if value is not None:
-            if (not isinstance(value, str) or not 1 <= len(value) <= 512
-                    or not re.fullmatch(r"[A-Za-z0-9_.=+/~-]+", value)):
-                raise ScrapeError("站点 API 凭据格式无效。", "SCRAPE_CREDENTIALS")
-            credentials[key] = value
-    if (credentials and provider not in {"nhentai", "dmm"}
-            or provider == "nhentai" and "affiliateId" in credentials):
-        raise ScrapeError("请只填写当前站点需要的 API 凭据。", "SCRAPE_CREDENTIALS")
-    if provider == "dmm" and set(credentials) != {"apiKey", "affiliateId"}:
-        raise ScrapeError("请填写 DMM Web Service 的 API ID 和 Affiliate ID。", "SCRAPE_CREDENTIALS")
-    handler = fetch_gallery if provider in {"ehentai", "nhentai"} else fetch_storefront
-    result = handler(provider, parsed, credentials, partial(request_source, cancel=cancel))
+    if api_key is not None:
+        if provider != "nhentai":
+            raise ScrapeError("当前站点不使用 API 凭据。", "SCRAPE_CREDENTIALS")
+        if not isinstance(api_key, str) or not re.fullmatch(r"[A-Za-z0-9_.=+/~-]{1,512}", api_key):
+            raise ScrapeError("站点 API 凭据格式无效。", "SCRAPE_CREDENTIALS")
+        credentials["apiKey"] = api_key
+    request = partial(request_source, cancel=cancel)
+    if provider == "bookwalker":
+        result = fetch_bookwalker(parsed, request)
+    elif provider in ("bangumi", "doujinshi"):
+        if provider == "doujinshi":
+            credentials["catalogPath"] = catalog_path
+        result = fetch_catalog(provider, parsed, credentials, request, cancel=cancel)
+    elif provider in ("ehentai", "nhentai"):
+        result = fetch_gallery(provider, parsed, credentials, request)
+    else:
+        result = fetch_storefront(provider, parsed, request)
     matched_provider, canonical = work_link(result["sourceUrl"])
     if matched_provider != provider:
         raise ScrapeError("返回的作品链接不属于当前站点。", "SCRAPE_RESPONSE")

@@ -173,9 +173,39 @@ class LibrarySearchTests(unittest.TestCase):
         self.assertTrue(result["cancelled"])
         self.assertIsNone(result["token"])
 
-    def test_dmm_requirements_and_ticket_scope(self):
-        with self.assertRaisesRegex(ServiceError, "Affiliate"):
+    def test_retired_provider_and_credentials_are_rejected(self):
+        with self.assertRaises(ServiceError):
             self.service.call("agent_search", {"ids": [self.one], "providers": ["dmm"]})
+        with self.assertRaises(ServiceError):
+            self.service.call("agent_search", {"ids": [self.one], "providers": ["dlsite"],
+                                               "credentials": {"dmm": {"affiliateId": "synthetic"}}})
+
+    def test_bookwalker_and_bangumi_search_keep_canonical_identity_and_work_with_draft_preview(self):
+        cases = (
+            ("bookwalker", "https://www.bookwalker.jp/de12345678-1234-abcd-7890-123456789abc/?ref=old",
+             "https://bookwalker.jp/de12345678-1234-abcd-7890-123456789abc/"),
+            ("bangumi", "https://bangumi.tv/subject/123/?ref=old", "https://bgm.tv/subject/123"),
+        )
+        for provider, reported, canonical in cases:
+            with self.subTest(provider=provider):
+                hit = {"url": reported, "title": "春天漫步", "authors": ["白石"]}
+                with patch.dict(_SEARCH, {provider: lambda *a, **k: [hit]}):
+                    found = self.service.call("agent_search", {"ids": [self.one], "providers": [provider]})
+                book = found["books"][0]
+                self.assertEqual(book["status"], "matched")
+                candidate = book["candidates"][0]
+                self.assertEqual(candidate["url"], canonical)
+                self.assertEqual(candidate["provider"], provider)
+                detail = {"provider": provider, "sourceUrl": canonical,
+                          "fields": {"title": hit["title"], "authors": hit["authors"], "publisher": "春风社"},
+                          "warnings": []}
+                with patch("comic_manage.library_search.scrape_preview", return_value=detail) as read:
+                    preview = self.service.call("agent_search_preview", {"token": found["token"],
+                                                                      "choices": [self.chosen(found)]})
+                self.assertEqual(read.call_args.args[0], canonical)
+                self.assertTrue(preview["token"])
+
+    def test_search_ticket_is_bound_to_the_original_library_scope(self):
         found = self.search([self.candidate()])
         with self.assertRaisesRegex(ServiceError, "书库"):
             self.service.call("agent_search_preview", {"token": found["token"], "choices": [self.chosen(found)],

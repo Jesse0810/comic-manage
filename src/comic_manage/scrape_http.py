@@ -14,7 +14,7 @@ from .sources import check_cancel
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT = 8
 RESPONSE_DEADLINE = 16
-API_HOSTS = frozenset({"api.e-hentai.org", "nhentai.net", "www.dlsite.com", "api.dmm.com"})
+API_HOSTS = frozenset({"api.e-hentai.org", "nhentai.net", "www.dlsite.com", "bookwalker.jp", "api.bgm.tv"})
 
 
 class ScrapeError(ValueError):

@@ -184,6 +184,7 @@ async function mainProcessFixture(options = {}) {
       ? { ModelConfigStore: class { connection(id) { return options.modelConnection(id) } } }
       : require('../model-config.cjs')
     if (name === './site-config.cjs') return require('../site-config.cjs')
+    if (name === './agent-skills.cjs') return require('../agent-skills.cjs')
     if (name === './model-options.cjs') return require('../model-options.cjs')
     if (name === './komga-config.cjs') return {KomgaConfigStore:FakeConfigStore, normalizeKomgaUrl}
     if (name === 'node:fs/promises') return {
@@ -194,7 +195,7 @@ async function mainProcessFixture(options = {}) {
   const module = {exports:{}}
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8')
   vm.runInNewContext(source, {
-    module, require:fakeRequire, __dirname:path.resolve(__dirname, '..'),
+    module, URL, require:fakeRequire, __dirname:path.resolve(__dirname, '..'),
     process:{env:{}, resourcesPath:'fixture-resources'},
     setInterval: callback => { intervals.push(callback); return {unref() {}} },
     clearInterval() {},
@@ -263,7 +264,6 @@ test('site search and preview use encrypted settings while the renderer can only
   const fixture = {dataDir, safeStorage, respond: method => ({ token: method === 'agent_search' ? 'result' : 'drafts', books: [] })}
   const settings = await mainProcessFixture(fixture)
   const credentials = {
-    dmm: { apiKey: 'synthetic-dmm-id', affiliateId: 'synthetic-990' },
     nhentai: { apiKey: 'synthetic-nhentai-key' },
   }
   await assert.rejects(settings.invoke('comic:call', 'site_config_get', { raw: true }), /额外参数/)
@@ -273,15 +273,18 @@ test('site search and preview use encrypted settings while the renderer can only
     assert(!JSON.stringify(status).includes(value.apiKey))
   }
   const main = await mainProcessFixture(fixture)
-  const [dmm, nhentai] = Object.values(await main.invoke('comic:call', 'site_config_get'))
-  assert.deepEqual([dmm, nhentai], [{ configured: true }, { configured: true }])
-  const request = { ids: ['work'], providers: ['dlsite', 'dmm'] }
+  const { doujinshi, nhentai } = await main.invoke('comic:call', 'site_config_get')
+  assert.equal(doujinshi.configured, false)
+  assert.equal(nhentai.configured, true)
+  const request = { ids: ['work'], providers: ['bookwalker', 'bangumi', 'doujinshi', 'nhentai'] }
   await assert.rejects(main.invoke('comic:call', 'agent_search', { ...request, providers: ['https://example.test'] }), /站点/)
   await assert.rejects(main.invoke('comic:call', 'agent_search', { ...request, komga_scope: 'forged' }), /不支持/)
   await assert.rejects(main.invoke('comic:call', 'agent_search', { ...request, credentials }), /不支持/)
+  await assert.rejects(main.invoke('comic:call', 'agent_search', { ...request, providers: ['dmm'] }), /站点/)
+  await assert.rejects(main.invoke('comic:call', 'scrape_preview', {url:'https://lexidou.moe/book/B2',catalogPath:path.join(dataDir,'fake.db')}), /设置/)
   const discovered = await main.invoke('comic:call', 'agent_search', request)
   assert.equal(discovered.token, 'result')
-  assert(!JSON.stringify(discovered).includes(credentials.dmm.apiKey))
+  assert(!JSON.stringify(discovered).includes(credentials.nhentai.apiKey))
   const preview = {token: discovered.token, choices: [{id:'work',candidateId:'candidate'}]}
   await assert.rejects(main.invoke('comic:call', 'agent_search_preview', { ...preview, credentials }), /不支持/)
   await assert.rejects(main.invoke('comic:call', 'agent_search_preview', { ...preview, choices: [{...preview.choices[0],url:'https://example.test'}] }), /候选/)
@@ -290,7 +293,7 @@ test('site search and preview use encrypted settings while the renderer can only
   assert.match(main.calls[0].params.komga_scope, /^[a-f0-9]{20}$/)
   assert.equal(main.calls[1].params.komga_scope, main.calls[0].params.komga_scope)
   assert.deepEqual(JSON.parse(JSON.stringify(main.calls[1].params.choices)), preview.choices)
-  assert.deepEqual(JSON.parse(JSON.stringify(main.calls[0].params.credentials)), {dmm: credentials.dmm})
+  assert.deepEqual(JSON.parse(JSON.stringify(main.calls[0].params.credentials)), credentials)
   assert.deepEqual(JSON.parse(JSON.stringify(main.calls[1].params.credentials)), credentials)
   assert.doesNotThrow(() => validateCall('agent_search_preview', main.calls[1].params))
   await assert.rejects(main.invoke('comic:call', 'site_config_clear', {provider:'dmm', extra: true}), /清除/)
@@ -298,6 +301,56 @@ test('site search and preview use encrypted settings while the renderer can only
   assert.equal(cleared.nhentai.configured, false)
   await main.invoke('comic:call', 'agent_search', {ids:['work'],providers:['nhentai']})
   assert.deepEqual(JSON.parse(JSON.stringify(main.calls[2].params.credentials)), {})
+})
+
+test('Agent resolves persisted skill text in main and rejects renderer overrides', async t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comic-skill-ipc-'))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const profile = {provider:'ollama',base_url:'http://127.0.0.1:11434',model:'fixture'}
+  const main = await mainProcessFixture({dataDir, modelConnection: async () => ({profile, api_key:'', name:'Example'})})
+  const input = {name:'署名核对', description:'', instructions:'核对作者和画师的署名。', scope:'organize', providers:[], enabled:true}
+  const [skill] = await main.invoke('comic:call','agent_skill_save',input)
+  const request = {ids:['work'], profile_id:'model', prompt:'整理资料', use_sources:false, skill_id:skill.id}
+  await assert.rejects(main.invoke('comic:call','agent_prepare',{...request, skill_instructions:'tampered'}), /不支持/)
+  await main.invoke('comic:call','agent_prepare',request)
+  assert.equal(main.calls[0].params.skill_instructions, input.instructions)
+  assert(!Object.hasOwn(main.calls[0].params, 'skill_id'))
+  assert.doesNotThrow(() => validateCall('agent_prepare', main.calls[0].params))
+  await main.invoke('comic:call','agent_skill_save',{...input, id:skill.id, enabled:false})
+  await assert.rejects(main.invoke('comic:call','agent_prepare',request), /停用/)
+  await main.invoke('comic:call','agent_skill_remove',{id:skill.id})
+  assert.equal((await main.invoke('comic:call','agent_skills_get')).length, 0)
+})
+
+test('archive selection validates before use and passes the chosen path only inside the main process', async t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comic-archive-ipc-'))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const filename = path.join(dataDir, 'catalog.sqlite')
+  fs.writeFileSync(filename, 'fixture')
+  let accepted = false
+  const main = await mainProcessFixture({
+    dataDir, dialog:{showOpenDialog:async () => ({canceled:false,filePaths:[filename]})},
+    respond: method => {
+      if (method === 'doujinshi_catalog_check' && !accepted) throw new Error('schema invalid')
+      return {}
+    },
+  })
+  await assert.rejects(main.invoke('comic:call','doujinshi_catalog_choose',{path:filename}), /参数/)
+  await assert.rejects(main.invoke('comic:call','doujinshi_catalog_choose'), /schema invalid/)
+  assert.equal((await main.invoke('comic:call','site_config_get')).doujinshi.configured,false)
+  accepted = true
+  const status = await main.invoke('comic:call','doujinshi_catalog_choose')
+  assert.equal(status.doujinshi.configured,true)
+  assert.equal(status.doujinshi.filename,'catalog.sqlite')
+  await main.invoke('comic:call','agent_search',{ids:['work'],providers:['doujinshi']})
+  const search = main.calls.find(call => call.method === 'agent_search').params
+  assert.equal(search.credentials.doujinshi.catalogPath, filename)
+  assert.doesNotThrow(() => validateCall('agent_search', search))
+  await main.invoke('comic:call','scrape_preview',{url:'https://lexidou.moe/book/B1'})
+  assert.equal(main.calls.at(-1).params.catalogPath,filename)
+  await main.invoke('comic:call','doujinshi_catalog_clear')
+  assert.equal((await main.invoke('comic:call','site_config_get')).doujinshi.configured,false)
+  assert(fs.existsSync(filename))
 })
 
 test('cancelling Agent while model credentials are loading prevents the model call', async () => {

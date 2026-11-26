@@ -7,6 +7,7 @@ import LibraryTable from './components/LibraryTable.vue'
 import LibraryFieldToolbar from './components/LibraryFieldToolbar.vue'
 import AgentWorkspace from './components/AgentWorkspace.vue'
 import AgentSearchWorkspace from './components/AgentSearchWorkspace.vue'
+import AgentSkillsDialog from './components/AgentSkillsDialog.vue'
 import { activeLibraryConditions, matchesLibraryConditions, type LibraryCondition, type LibrarySort } from './library-fields'
 import { buildLibraryEntries } from './library-groups'
 import ImportDialog from './components/ImportDialog.vue'
@@ -21,8 +22,8 @@ import ExportPlanDialog from './components/ExportPlanDialog.vue'
 import MetadataScrapeDialog from './components/MetadataScrapeDialog.vue'
 import ModelSettingsDialog from './components/ModelSettingsDialog.vue'
 import SiteSettingsDialog from './components/SiteSettingsDialog.vue'
-import type { Comic, Metadata, Bootstrap, ComicStatus, ExportPlan, ImportResult, KomgaConfig, KomgaSyncResult, KomgaPullResult, ReviewSyncPlan, ReviewSyncResult, KomgaAutoSyncJob, KomgaAutoSyncJobs, ScrapeApplication, ScrapeFields, ModelConfiguration, SiteConfiguration } from './types'
-import { clone, errorMessage, customTags, collectionMode, comicGenres, komgaAutoSyncLabels, scrapeFieldKeys } from './types'
+import type { Comic, Metadata, Bootstrap, ComicStatus, ExportPlan, ImportResult, KomgaConfig, KomgaSyncResult, KomgaPullResult, ReviewSyncPlan, ReviewSyncResult, KomgaAutoSyncJob, KomgaAutoSyncJobs, ScrapeApplication, ScrapeFields, ModelConfiguration, SiteConfiguration, AgentSkill, AgentSkillInput } from './types'
+import { clone, errorMessage, customTags, collectionMode, comicGenres, komgaAutoSyncLabels, scrapeFieldKeys, scrapeProviders } from './types'
 import { invoke } from './api'
 
 type Section = 'all' | ComicStatus
@@ -91,6 +92,11 @@ const modelSettingsVisible = ref(false)
 const siteSettingsVisible = ref(false)
 const siteConfig = ref<SiteConfiguration | null>(null)
 const siteConfigLoading = ref(false)
+const agentSkills = ref<AgentSkill[]>([])
+const skillsVisible = ref(false)
+const skillsBusy = ref(false)
+const skillsError = ref('')
+const skillSeed = ref<Partial<Omit<AgentSkill, 'id'>> | null>(null)
 const agentMode = ref(false)
 const agentTab = ref<'organize' | 'search'>('organize')
 const agentVisited = ref(false)
@@ -230,6 +236,28 @@ async function loadModelConfiguration() {
 function openModelSettings() {
   modelSettingsVisible.value = true
 }
+async function loadSkills() {
+  if (skillsBusy.value) return
+  skillsBusy.value = true
+  skillsError.value = ''
+  try { agentSkills.value = await invoke<AgentSkill[]>('agent_skills_get') }
+  catch (error) { skillsError.value = errorMessage(error) }
+  finally { skillsBusy.value = false }
+}
+function openSkills(seed: Partial<Omit<AgentSkill, 'id'>> | null = null) {
+  skillSeed.value = seed
+  skillsVisible.value = true
+  void loadSkills()
+}
+async function changeSkill(method: 'agent_skill_save' | 'agent_skill_remove', data: AgentSkillInput | { id: string }) {
+  if (skillsBusy.value) return
+  skillsBusy.value = true
+  skillsError.value = ''
+  try { agentSkills.value = await invoke<AgentSkill[]>(method, { ...data }) }
+  catch (error) { skillsError.value = errorMessage(error) }
+  finally { skillsBusy.value = false }
+}
+
 async function loadSiteConfiguration() {
   if (siteConfigLoading.value) return
   siteConfigLoading.value = true
@@ -327,6 +355,7 @@ async function openAgentWorkspace() {
   agentVisited.value = true
   agentMode.value = true
   if (!siteConfig.value) void loadSiteConfiguration()
+  void loadSkills()
 }
 function selectLibrarySection(target: Section) {
   if (agentWorking.value) return
@@ -751,9 +780,10 @@ onBeforeUnmount(() => unsubscribe?.())
       <nav class="navigation">
         <button v-for="item in navigation" :key="item.key" :class="{ active: !agentMode && section === item.key }" :disabled="agentWorking" @click="selectLibrarySection(item.key)"><el-icon :size="18"><component :is="item.icon" /></el-icon><span>{{ item.title }}</span><b>{{ counts[item.key] }}</b></button>
         <button data-testid="agent-open" class="agent-nav" :class="{ active: agentMode }" :aria-current="agentMode ? 'page' : undefined" :disabled="disabled" @click="openAgentWorkspace"><el-icon :size="18"><MagicStick /></el-icon><span>Agent</span></button>
+        <button data-testid="agent-skills-open" :disabled="disabled" @click="openSkills()"><el-icon :size="18"><Collection /></el-icon><span>技能</span></button>
       </nav>
       <div class="sidebar-note"><div class="sidebar-note-icon"><el-icon><Lock /></el-icon></div><div><strong>原图保留，资料有序</strong><p>审核后生成成品，<br />可同步资料到你的 Komga。</p></div></div>
-      <div class="sidebar-bottom"><button :disabled="disabled" @click="backup"><el-icon><CopyDocument /></el-icon>备份资料库</button><button data-testid="komga-settings" :disabled="disabled" @click="openKomgaSettings"><el-icon><Setting /></el-icon>Komga 连接设置<span v-if="autoSyncPendingCount" class="sidebar-job-count" :title="`${autoSyncPendingCount} 项同步任务等待或需要处理`">{{ autoSyncPendingCount }}</span></button><button data-testid="model-settings-open" :disabled="disabled" @click="openModelSettings"><el-icon><Connection /></el-icon>模型管理</button><button data-testid="site-settings-open" :disabled="disabled" @click="openSiteSettings"><el-icon><Lock /></el-icon>站点 API 设置</button><button @click="settingsVisible = true"><el-icon><Monitor /></el-icon>工作区信息</button><div class="version-row"><span>本地桌面版</span><span v-if="version">v{{ version }}</span></div></div>
+      <div class="sidebar-bottom"><button :disabled="disabled" @click="backup"><el-icon><CopyDocument /></el-icon>备份资料库</button><button data-testid="komga-settings" :disabled="disabled" @click="openKomgaSettings"><el-icon><Setting /></el-icon>Komga 连接设置<span v-if="autoSyncPendingCount" class="sidebar-job-count" :title="`${autoSyncPendingCount} 项同步任务等待或需要处理`">{{ autoSyncPendingCount }}</span></button><button data-testid="model-settings-open" :disabled="disabled" @click="openModelSettings"><el-icon><Connection /></el-icon>模型管理</button><button data-testid="site-settings-open" :disabled="disabled" @click="openSiteSettings"><el-icon><Lock /></el-icon>刮削来源设置</button><button @click="settingsVisible = true"><el-icon><Monitor /></el-icon>工作区信息</button><div class="version-row"><span>本地桌面版</span><span v-if="version">v{{ version }}</span></div></div>
     </aside>
 
     <main class="workspace" :class="{ 'workspace-editor-expanded': editorExpanded && !agentMode }">
@@ -774,11 +804,12 @@ onBeforeUnmount(() => unsubscribe?.())
           :aria-pressed="agentTab === 'search'" :disabled="agentWorking" @click="agentTab = 'search'">站点搜索</el-button>
       </div>
       <AgentWorkspace v-if="agentVisited" v-show="agentMode && agentTab === 'organize'" :selected="agentSelected" :filtered="agentFiltered"
-        :configuration="modelConfiguration" :disabled="agentUnavailable" @model-settings="openModelSettings"
+        :configuration="modelConfiguration" :skills="agentSkills" :disabled="agentUnavailable" @model-settings="openModelSettings"
+        @skills-settings="openSkills()" @capture-skill="openSkills"
         @task-state="agentWorking = $event" @applied="refreshAfterAgent" />
       <AgentSearchWorkspace v-if="agentVisited" v-show="agentMode && agentTab === 'search'" :selected="agentSelected"
-        :filtered="agentFiltered" :disabled="agentUnavailable" :site-config="siteConfig" :site-config-loading="siteConfigLoading"
-        @site-settings="openSiteSettings" @task-state="agentWorking = $event" @applied="refreshAfterAgent" />
+        :filtered="agentFiltered" :disabled="agentUnavailable" :site-config="siteConfig" :site-config-loading="siteConfigLoading" :skills="agentSkills"
+        @skills-settings="openSkills()" @capture-skill="openSkills" @site-settings="openSiteSettings" @task-state="agentWorking = $event" @applied="refreshAfterAgent" />
 
       <div v-show="!agentMode" class="work-area">
         <section v-show="!editorExpanded" class="library-panel">
@@ -817,6 +848,8 @@ onBeforeUnmount(() => unsubscribe?.())
     <MetadataScrapeDialog v-model="scrapeVisible" :comic="current" :metadata="form" :disabled="disabled || currentReadOnly || !!current?.remote?.conflict"
       :model-configuration="modelConfiguration" @model-settings="openModelSettings" @apply="applyScrapedMetadata" />
     <ModelSettingsDialog v-model="modelSettingsVisible" :configuration="modelConfiguration" @updated="modelConfiguration = $event" />
+    <AgentSkillsDialog v-model="skillsVisible" :skills="agentSkills" :providers="scrapeProviders" :seed="skillSeed"
+      :busy="skillsBusy" :error="skillsError" @save="changeSkill('agent_skill_save', $event)" @remove="changeSkill('agent_skill_remove', { id: $event })" />
     <SiteSettingsDialog v-model="siteSettingsVisible" :disabled="agentWorking" @updated="siteConfig = $event" />
     <ImportDialog v-model="importVisible" :authors="authors" :message="taskMessage" @state="dialogTask" @completed="imported" />
     <BatchEditDialog :has-remote="comics.some(comic => batchIds.includes(comic.id) && comic.kind === 'komga')" v-model="batchVisible" :ids="batchIds" :authors="authors" :modes="comics.filter(comic => batchIds.includes(comic.id)).map(comic => collectionMode(comic.metadata))" :ratings="comics.filter(comic => batchIds.includes(comic.id)).map(comic => comic.metadata.age_rating)" @state="dialogTask" @completed="batchSaved" />

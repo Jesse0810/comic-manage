@@ -16,28 +16,39 @@ from .metadata import unique
 from .model_assist import _safe_text
 from .repository import Repository
 from .scrape import SITE_PROPOSAL_FIELDS, _fields, scrape_preview, work_link
+from .scrape_bookwalker import bookwalker_identity, search_bookwalker
+from .scrape_catalogs import catalog_identity, search_catalog
 from .scrape_galleries import _EH_PATH, _NH_PATH
 from .scrape_http import ScrapeError
-from .scrape_storefronts import _dlsite_identity, _dmm_identity, _source_url
+from .scrape_storefronts import _dlsite_identity, _source_url
 from .search_galleries import search_gallery
 from .search_stores import search_store
 from .sources import Cancelled, check_cancel
 
 
-SEARCH_PROVIDERS = {"dlsite": "DLsite", "dmm": "DMM/FANZA", "ehentai": "E-Hentai", "nhentai": "nhentai"}
-_SEARCH = {"dlsite": search_store, "dmm": search_store, "ehentai": search_gallery, "nhentai": search_gallery}
+SEARCH_PROVIDERS = {"dlsite": "DLsite", "bookwalker": "BookWalker", "bangumi": "Bangumi",
+                    "doujinshi": "Doujinshi（离线归档）", "ehentai": "E-Hentai", "nhentai": "nhentai"}
+
+
+def _bookwalker_search(_provider, title, authors, _credentials, cancel=None):
+    return search_bookwalker(title, authors, cancel=cancel)
+
+
+_SEARCH = {"dlsite": search_store, "bookwalker": _bookwalker_search, "bangumi": search_catalog,
+           "doujinshi": search_catalog, "ehentai": search_gallery, "nhentai": search_gallery}
 _MAX_CANDIDATES = 10
 _TICKET_TTL = 45 * 60
 _TICKET_LIMIT = 6
 _DATE_FIELDS = ("year", "month", "day")
 _ADDITIVE = {"tags", "release_platforms"}
-_STOP_CODES = {"SCRAPE_AUTH", "SCRAPE_CREDENTIALS", "SCRAPE_RATE_LIMIT", "SCRAPE_RESTRICTED", "SCRAPE_NETWORK"}
+_STOP_CODES = {"SCRAPE_AUTH", "SCRAPE_CREDENTIALS", "SCRAPE_RATE_LIMIT", "SCRAPE_RESTRICTED", "SCRAPE_NETWORK", "SCRAPE_ARCHIVE"}
 _NOTICES = {
     "SCRAPE_AUTH": "站点拒绝访问，请核对权限或 API 凭据。",
     "SCRAPE_CREDENTIALS": "API 凭据无效，请重新填写。",
     "SCRAPE_RATE_LIMIT": "站点限制了请求频率，请稍后重试。",
     "SCRAPE_RESTRICTED": "站点要求登录、跳转或当前地区不可访问。",
     "SCRAPE_NETWORK": "无法连接站点，请检查网络。",
+    "SCRAPE_ARCHIVE": "请在刮削来源设置中选择可用的 LexiDou SQLite 归档。",
 }
 _KNOWN_VERSIONS = re.compile(r"(?:^|\s|[【\[(（])(?:有文字|無文字|无文字|無字版|无字版|textless|no text)(?:$|\s|[】\])）])", re.I)
 
@@ -51,11 +62,16 @@ class _SearchTicket:
 
 
 def _credentials(value) -> dict:
-    if not isinstance(value, dict) or set(value) - {"dmm", "nhentai"}:
+    if not isinstance(value, dict) or set(value) - {"nhentai", "doujinshi"}:
         raise AgentError("站点凭据格式无效。")
     result = {}
     for provider, values in value.items():
-        allowed = {"apiKey", "affiliateId"} if provider == "dmm" else {"apiKey"}
+        if provider == "doujinshi":
+            if not isinstance(values, dict) or set(values) != {"catalogPath"} or not _text(values["catalogPath"], 32767):
+                raise AgentError("Doujinshi 归档配置无效。")
+            result[provider] = values
+            continue
+        allowed = {"apiKey"}
         if not isinstance(values, dict) or set(values) - allowed or any(
             not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_.=+/~-]{1,512}", item)
             for item in values.values()
@@ -70,11 +86,10 @@ def _identity(url: str) -> tuple[str, str, str]:
     if provider == "dlsite":
         identity = _dlsite_identity(parsed)
         return provider, identity, _source_url(parsed)
-    if provider == "dmm":
-        identity = _dmm_identity(parsed)
-        # DMM and FANZA can use different service identifiers for the same title.
-        family = "FANZA" if ".co.jp" in parsed.hostname else "DMM"
-        return provider, family + ":" + identity, _source_url(parsed, identity)
+    if provider in ("bookwalker", "bangumi", "doujinshi"):
+        canonical, identity = (bookwalker_identity(parsed) if provider == "bookwalker"
+                               else catalog_identity(provider, parsed))
+        return provider, identity, canonical
     match = (_EH_PATH if provider == "ehentai" else _NH_PATH).fullmatch(parsed.path)
     if not match:
         raise ScrapeError("来源没有提供有效的作品详情地址。", "SCRAPE_URL")
@@ -247,9 +262,8 @@ class LibrarySearch:
                 or len(set(providers)) != len(providers)):
             raise AgentError("请选择要搜索的站点。")
         credentials = _credentials(params.get("credentials", {}))
-        if "dmm" in providers and set(credentials.get("dmm", {})) != {"apiKey", "affiliateId"}:
-            raise AgentError("请填写 DMM/FANZA 的 API ID 和 Affiliate ID。")
         scope = _scope(params.get("komga_scope", ""))
+        priority = {site: index for index, site in enumerate(providers)}
         rows, actionable, unavailable, cache = [], {}, {}, {}
         try:
             for index, identity in enumerate(ids, 1):
@@ -308,7 +322,7 @@ class LibrarySearch:
                         if score > 0:
                             if candidate["id"] not in collected or score > collected[candidate["id"]][0]:
                                 collected[candidate["id"]] = (score, confident, {**candidate, "reasons": reasons})
-                ranked = sorted(collected.values(), key=lambda hit: (-hit[0], hit[2]["provider"], hit[2]["id"]))
+                ranked = sorted(collected.values(), key=lambda hit: (-hit[0], priority[hit[2]["provider"]], hit[2]["id"]))
                 if partial:
                     row["warnings"].append("至少一个站点返回了部分结果，可能还有其他候选。")
                 if not ranked:
@@ -373,8 +387,8 @@ class LibrarySearch:
                 if key not in cache:
                     cred = credentials.get(site, {})
                     try:
-                        detail = scrape_preview(url, api_key=cred.get("apiKey"), affiliate_id=cred.get("affiliateId"),
-                                                cancel=cancel)
+                        detail = scrape_preview(url, api_key=cred.get("apiKey"),
+                                                catalog_path=cred.get("catalogPath"), cancel=cancel)
                         if _identity(detail["sourceUrl"])[:2] != key:
                             raise ScrapeError("站点返回了不同的作品。", "SCRAPE_RESPONSE")
                         cache[key] = detail

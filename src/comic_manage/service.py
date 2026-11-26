@@ -19,6 +19,7 @@ from typing import Callable, TextIO
 
 from .metadata import AGE_RATINGS, GENRES, METADATA_RULES_VERSION, Metadata, to_comicinfo
 from .scrape import scrape_preview
+from .scrape_catalogs import check_doujinshi_catalog
 from .scrape_http import ScrapeError
 from .model_assist import assist_preview, test_profile
 from .model_catalog import discover_models
@@ -193,7 +194,7 @@ def _folder_link(path: Path) -> bool:
 
 
 class ComicService:
-    METHODS = frozenset({"bootstrap", "scan", "import", "save", "approve", "page", "xml", "scrape_preview", "model_test", "model_assist", "model_catalog", "agent_prepare", "agent_apply", "agent_search", "agent_search_preview",
+    METHODS = frozenset({"bootstrap", "scan", "import", "save", "approve", "page", "xml", "scrape_preview", "doujinshi_catalog_check", "model_test", "model_assist", "model_catalog", "agent_prepare", "agent_apply", "agent_search", "agent_search_preview",
                          "plan", "export", "cancel", "set_output", "backup", "browse_folders",
                          "prepare_import", "commit_import", "remove", "batch_edit", "batch_number", "export_komga", "komga_test", "komga_sync", "komga_pull", "komga_resolve", "source_context", "prepare_review_sync", "commit_review_sync", "komga_jobs", "komga_jobs_retry", "komga_jobs_run"})
 
@@ -323,13 +324,21 @@ class ComicService:
         if method == "source_context":
             comic = self.repo.get(_string(params.get("id"), "id"))
             return {"kind": comic.kind, "remote": comic.remote}
+        if method == "doujinshi_catalog_check":
+            if set(params) != {"path"}:
+                raise ServiceError("归档校验参数无效。")
+            try:
+                check_doujinshi_catalog(_string(params["path"], "归档文件"), cancel=cancel)
+            except ScrapeError as error:
+                raise ServiceError(str(error), error.code) from None
+            return {"valid": True}
         if method == "scrape_preview":
-            if set(params) - {"url", "apiKey", "affiliateId"}:
+            if set(params) - {"url", "apiKey", "catalogPath"}:
                 raise ServiceError("刮削预览只接受作品链接和站点 API 凭据。")
             url = _string(params.get("url"), "作品链接")
             try:
                 return scrape_preview(url, api_key=params.get("apiKey"),
-                                      affiliate_id=params.get("affiliateId"), cancel=cancel)
+                                      catalog_path=params.get("catalogPath"), cancel=cancel)
             except ScrapeError as error:
                 raise ServiceError(str(error), error.code) from None
             except (OSError, ValueError, KeyError, TypeError, RecursionError):

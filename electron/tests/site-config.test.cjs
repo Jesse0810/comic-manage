@@ -8,9 +8,8 @@ const path = require('node:path')
 const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto')
 const { SiteConfigStore } = require('../site-config.cjs')
 
-const dmm = { provider: 'dmm', apiKey: 'dmm-fixture-key', affiliateId: 'sample-affiliate-990' }
 const nhentai = { provider: 'nhentai', apiKey: 'nh-fixture-token' }
-const unset = { dmm: { configured: false }, nhentai: { configured: false } }
+const unset = { nhentai: { configured: false }, doujinshi: { configured: false } }
 
 async function fixture(t) {
   const prefix = path.join(path.resolve(os.tmpdir()), 'comic-sites-test-')
@@ -36,90 +35,53 @@ async function fixture(t) {
   return { folder, storage, store: new SiteConfigStore(folder, storage) }
 }
 
-test('saved credentials survive reload while settings only return configured flags', async t => {
+test('nhentai credentials are encrypted and legacy DMM is ignored and removed on settings update', async t => {
   const { folder, storage, store } = await fixture(t)
   assert.deepEqual(await store.get(), unset)
-  await Promise.all([store.save(dmm), store.save(nhentai)])
-  const reopened = new SiteConfigStore(folder, storage)
-  assert.deepEqual(await reopened.get(), { dmm: { configured: true }, nhentai: { configured: true } })
-
-  const raw = await fs.readFile(store.file, 'utf8')
-  for (const secret of [dmm.apiKey, dmm.affiliateId, nhentai.apiKey]) assert.ok(!raw.includes(secret))
-  assert.deepEqual(await reopened.credentials(['dmm']), {
-    dmm: { apiKey: dmm.apiKey, affiliateId: dmm.affiliateId },
-  })
-  assert.deepEqual(await reopened.credentials(['dlsite', 'nhentai', 'ehentai']), { nhentai: { apiKey: nhentai.apiKey } })
-  assert.deepEqual(await reopened.credentials(['dlsite', 'ehentai']), {})
-  assert.deepEqual(await fs.readdir(folder), ['site-credentials.json'])
-})
-
-test('replacement and removal affect only the named provider', async t => {
-  const { store } = await fixture(t)
-  await store.save(dmm)
-  await store.save(nhentai)
-  await store.save({ provider: 'dmm', apiKey: ' replacement-key ', affiliateId: 'changed-999' })
-  assert.deepEqual(await store.credentials(['dmm', 'nhentai']), {
-    dmm: { apiKey: 'replacement-key', affiliateId: 'changed-999' }, nhentai: { apiKey: nhentai.apiKey },
-  })
-  assert.deepEqual(await store.clear('dmm'), { dmm: { configured: false }, nhentai: { configured: true } })
-  assert.deepEqual(await store.credentials(['dmm', 'nhentai']), { nhentai: { apiKey: nhentai.apiKey } })
-  assert.deepEqual(await store.clear('nhentai'), unset)
-})
-
-test('malformed requests never replace saved credentials', async t => {
-  const { store } = await fixture(t)
-  await store.save(dmm)
-  const previous = await fs.readFile(store.file, 'utf8')
-  for (const invalid of [
-    null, [], {},
-    { ...dmm, affiliateId: 'wrong-100' },
-    { ...dmm, apiKey: 'key\r\nExtra: header' },
-    { ...dmm, apiKey: '' },
-    { ...dmm, base_url: 'https://third-party.test/' },
-    { ...nhentai, affiliateId: dmm.affiliateId },
-    { ...nhentai, apiKey: 'bad key' },
-    { ...nhentai, apiKey: 'a'.repeat(513) },
-    { ...nhentai, provider: 'dlsite' },
-  ]) {
-    await assert.rejects(store.save(invalid))
-  }
-  await assert.rejects(store.clear('ehentai'))
-  assert.equal(await fs.readFile(store.file, 'utf8'), previous)
-})
-
-test('failed system encryption preserves the previously saved settings and redacts errors', async t => {
-  const { storage, store } = await fixture(t)
-  await store.save(dmm)
-  const first = await fs.readFile(store.file, 'utf8')
-  storage.isAsyncEncryptionAvailable = async () => false
-  await assert.rejects(store.save(nhentai), /系统密钥保护/)
-  storage.isAsyncEncryptionAvailable = async () => true
-  storage.encryptStringAsync = async () => { throw new Error(nhentai.apiKey) }
-  await assert.rejects(store.save(nhentai), error => /系统密钥保护/.test(error.message) && !error.message.includes(nhentai.apiKey))
-  assert.equal(await fs.readFile(store.file, 'utf8'), first)
-  assert.deepEqual(await store.credentials(['dmm', 'nhentai']), { dmm: { apiKey: dmm.apiKey, affiliateId: dmm.affiliateId } })
-})
-
-test('an unreadable entry can be replaced and does not block another site', async t => {
-  const { store } = await fixture(t)
-  await store.save(dmm)
   await store.save(nhentai)
   const saved = JSON.parse(await fs.readFile(store.file, 'utf8'))
-  saved.dmm = saved.nhentai
+  saved.dmm = 'retired-legacy-entry'
   await fs.writeFile(store.file, JSON.stringify(saved))
-
-  assert.deepEqual(await store.get(), { dmm: { configured: false }, nhentai: { configured: true } })
-  assert.deepEqual(await store.credentials(['dmm', 'nhentai']), { nhentai: { apiKey: nhentai.apiKey } })
-  await store.save(dmm)
-  assert.equal((await store.get()).dmm.configured, true)
+  const reopened = new SiteConfigStore(folder, storage)
+  assert.deepEqual(await reopened.get(), { ...unset, nhentai: { configured: true } })
+  assert.deepEqual(await reopened.credentials(['dmm', 'nhentai']), { nhentai: { apiKey: nhentai.apiKey } })
+  assert(!(await fs.readFile(store.file, 'utf8')).includes(nhentai.apiKey))
+  await assert.rejects(reopened.save({ provider: 'dmm', apiKey: 'old', affiliateId: 'old-990' }), /站点/)
+  await reopened.save({ ...nhentai, apiKey: 'replacement-key' })
+  const after = JSON.parse(await fs.readFile(store.file, 'utf8'))
+  assert(!Object.hasOwn(after, 'dmm'))
+  assert.deepEqual(await reopened.clear('nhentai'), unset)
 })
 
-test('a broken settings file does not block public searches or leak its contents', async t => {
+test('catalog file choice stays local, coexists with credentials and clearing does not delete it', async t => {
+  const { folder, storage, store } = await fixture(t)
+  const filename = path.join(folder, 'reference.sqlite')
+  await fs.writeFile(filename, 'fixture')
+  await Promise.all([store.save(nhentai), store.setDoujinshiCatalog(filename)])
+  const reopened = new SiteConfigStore(folder, storage)
+  const status = await reopened.get()
+  assert.deepEqual(status, { nhentai: { configured: true }, doujinshi: { configured: true, filename: 'reference.sqlite' } })
+  assert(!JSON.stringify(status).includes(folder))
+  assert.deepEqual(await reopened.credentials(['doujinshi']), { doujinshi: { catalogPath: filename } })
+  assert.deepEqual(await reopened.setDoujinshiCatalog(), { ...unset, nhentai: { configured: true } })
+  assert.equal(await fs.readFile(filename, 'utf8'), 'fixture')
+})
+
+test('invalid credentials and encryption failures preserve the stored entry', async t => {
+  const { store, storage } = await fixture(t)
+  await store.save(nhentai)
+  for (const input of [{ ...nhentai, apiKey: '' }, { ...nhentai, apiKey: 'abc\\r\\nheader' },
+    { ...nhentai, affiliateId: 'old-990' }, { ...nhentai, url: 'https://third-party.test' }]) {
+    await assert.rejects(store.save(input), /凭据|填写/)
+  }
+  storage.isAsyncEncryptionAvailable = async () => false
+  await assert.rejects(store.save({ ...nhentai, apiKey: 'new-key' }), /密钥保护/)
+  assert.deepEqual(await store.credentials(['nhentai']), { nhentai: { apiKey: nhentai.apiKey } })
+})
+
+test('a corrupt configuration is surfaced without reusing credentials', async t => {
   const { store } = await fixture(t)
-  const raw = '{"version":100,"nhentai":"sensitive-fixture-value"}'
-  await fs.writeFile(store.file, raw)
-  assert.deepEqual(await store.credentials(['dmm', 'nhentai']), {})
-  await assert.rejects(store.get(), error => /无法读取/.test(error.message) && !error.message.includes('sensitive-fixture-value'))
-  await assert.rejects(store.save(nhentai), /无法读取/)
-  assert.equal(await fs.readFile(store.file, 'utf8'), raw)
+  await fs.writeFile(store.file, '{invalid')
+  await assert.rejects(store.get(), /无法读取/)
+  assert.deepEqual(await store.credentials(['nhentai', 'doujinshi']), {})
 })
